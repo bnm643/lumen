@@ -1,0 +1,40 @@
+[package]
+name = "lumen"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "COSMIC desktop viewer for local AI agents"
+readme = "README.md"
+publish = false
+rust-version = "1.93"
+
+[features]
+default = ["gui"]
+gui = ["dep:libcosmic"]
+
+[dependencies]
+libc = "0.2"
+pulldown-cmark = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+toml = "0.8"
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic"
+rev = "86c4595ae93938fc9e18d50d4d2bbfd44d475def"
+default-features = false
+optional = true
+features = ["dbus-config", "tokio", "wayland", "wgpu", "x11"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[[bin]]
+name = "lumen"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "fake_acp"
+path = "src/bin/fake_acp.rs"

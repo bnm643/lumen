@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Lumen
+GenericName=Agent viewer
+Comment=Watch local AI agents and their live reasoning
+Exec=lumen
+Icon=app.lumen.AgentViewer
+Terminal=false
+Categories=Development;Utility;
+Keywords=AI;agent;local;llama;
+StartupWMClass=app.lumen.AgentViewer

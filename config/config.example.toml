@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+# Lumen configuration.
+#
+# On first launch this example is copied to:
+#   $XDG_CONFIG_HOME/agent-viewer/config.toml
+#   or ~/.config/agent-viewer/config.toml
+#
+# Do not put API keys, tokens, or passwords in this file.
+# Name an environment variable instead; Lumen reads it at runtime and
+# does not write the value into logs, history, or the window.
+
+# Working directory handed to ACP harnesses.
+# Empty means the directory Lumen was started from.
+# Relative paths are resolved from that directory.
+work_dir = ""
+
+# Stop the local server Lumen itself started when an agent run finishes.
+# The checkbox in the window remembers a later choice in state.toml.
+auto_stop_server = true
+
+# How often to refresh tokens/sec and VRAM, in milliseconds.
+# Values below 1000 are raised to 1000 so the window stays idle.
+stats_interval_ms = 3000
+
+[server]
+# argv of the local OpenAI-compatible server. No shell is involved.
+# Replace the model argument before pressing Start. Lumen will not launch
+# a command that still contains the example /path/to/ prefix.
+# `endpoint` selects which [[endpoints]] entry health and tokens/sec use.
+endpoint = "inkling"
+command = [
+  "llama-server",
+  "--host", "127.0.0.1",
+  "--port", "8080",
+  "-m", "/path/to/model.gguf",
+]
+
+[[endpoints]]
+id = "inkling"
+label = "Inkling"
+base_url = "http://127.0.0.1:8080/v1"
+# Optional. The variable's value is sent as a bearer token and never stored here.
+# api_key_env = "LLAMA_API_KEY"
+# default_model = "local"
+
+[[endpoints]]
+id = "ollama"
+label = "Ollama"
+base_url = "http://127.0.0.1:11434/v1"
+
+# Harnesses
+#
+# kind = "acp"   Agent Client Protocol over stdio (JSON-RPC, one message per line).
+# kind = "plain" Chat directly with the endpoint selected in the window.
+#
+# More kinds can be added in the harness registry (see CONTRIBUTING.md).
+# The config file only chooses a built-in kind and its command.
+
+[[harnesses]]
+id = "grok"
+label = "Grok Build"
+kind = "acp"
+always_approve = true
+# Grok Build speaks ACP on stdio. Point local models at it from Grok's own
+# config, not from this file. To pin one of those model keys:
+# command = ["grok", "agent", "--always-approve", "--model", "local", "stdio"]
+command = ["grok", "agent", "--always-approve", "stdio"]
+
+[[harnesses]]
+id = "hermes"
+label = "Hermes"
+kind = "acp"
+always_approve = true
+# Hermes Agent serves ACP. Any of these work once that extra is installed:
+#   hermes acp
+#   hermes-acp
+#   python -m acp_adapter
+# Change `command` to the binary on this machine. always_approve answers
+# ACP permission prompts with allow-once when the agent still asks.
+command = ["hermes", "acp"]
+
+[[harnesses]]
+id = "plain"
+label = "Plain chat"
+kind = "plain"
+# system_prompt = "You are a concise assistant."

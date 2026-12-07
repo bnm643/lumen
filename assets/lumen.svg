@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#1a1b26"/>
+  <path d="M64 16l10 18H54L64 16z" fill="#7aa2f7"/>
+  <rect x="38" y="36" width="52" height="54" rx="12" fill="#7dcfff"/>
+  <rect x="50" y="48" width="28" height="30" rx="6" fill="#1a1b26"/>
+  <rect x="54" y="92" width="20" height="8" rx="2" fill="#bb9af7"/>
+  <rect x="60" y="100" width="8" height="12" rx="2" fill="#c0caf5"/>
+</svg>
