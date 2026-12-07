@@ -8,6 +8,7 @@ use crate::events::{AgentEvent, PermissionOption, PromptCmd, SessionLaunch};
 use crate::history::{self, history_label};
 use crate::server::{self, Probe};
 use cosmic::app::{Settings, Task};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{Alignment, Length, Size, Subscription};
 use cosmic::widget::nav_bar;
 use cosmic::{executor, iced, widget, Application, ApplicationExt, Core, Element};
@@ -47,8 +48,8 @@ fn load_flags() -> Flags {
             "--geometry" => {
                 if let Some((w, h)) = args.next().as_deref().and_then(|spec| spec.split_once('x')) {
                     if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
-                        width = w.clamp(960.0, 3840.0);
-                        height = h.clamp(640.0, 2400.0);
+                        width = w.clamp(480.0, 3840.0);
+                        height = h.clamp(560.0, 2400.0);
                     }
                 }
             }
@@ -160,6 +161,16 @@ struct App {
     reasoning_open: bool,
     tools: Vec<ToolRow>,
     banner: String,
+    banner_expanded: bool,
+    models_error: String,
+    models_error_expanded: bool,
+    models_failed: bool,
+    models_dismissed: bool,
+    models_inflight: bool,
+    viewport_w: f32,
+    viewport_h: f32,
+    /// True once a resize event has supplied pixels in the same units as `Core`.
+    viewport_physical: bool,
     harness_status: String,
     turn_active: bool,
     server_status: String,
@@ -187,6 +198,7 @@ enum Message {
     Cancel,
     Endpoint(usize),
     Model(usize),
+    Harness(usize),
     ToggleReasoning,
     AutoStop(bool),
     StartServer,
@@ -196,6 +208,10 @@ enum Message {
     Sample(Probe),
     Models(Vec<String>),
     ModelsFailed(String),
+    DismissBanner,
+    ToggleBanner,
+    DismissModels,
+    ToggleModels,
     Agent { gen: u64, event: Option<AgentEvent> },
     PermissionChosen(u64, String),
 }
@@ -269,6 +285,15 @@ impl Application for App {
             reasoning_open: true,
             tools: Vec::new(),
             banner: flags.config_error.unwrap_or_default(),
+            banner_expanded: false,
+            models_error: String::new(),
+            models_error_expanded: false,
+            models_failed: false,
+            models_dismissed: false,
+            models_inflight: false,
+            viewport_w: flags.width,
+            viewport_h: flags.height,
+            viewport_physical: false,
             harness_status: if flags.demo {
                 "Sample session".into()
             } else {
@@ -295,6 +320,9 @@ impl Application for App {
         if flags.demo {
             app.model_labels = vec!["inkling".into()];
             app.load_sample();
+        }
+        if flags.width <= SIDEBAR_BREAK {
+            app.core.nav_bar_set_toggled(false);
         }
         let title = app.update_title();
         let models = if flags.demo {
@@ -323,6 +351,17 @@ impl Application for App {
         Vec::new()
     }
 
+    fn on_window_resize(&mut self, _id: cosmic::iced::window::Id, width: f32, height: f32) {
+        let previous = self.logical_size();
+        self.viewport_w = width;
+        self.viewport_h = height;
+        self.viewport_physical = true;
+        let current = self.logical_size();
+        if let Some(open) = sidebar_toggle(previous.0, current.0) {
+            self.core.nav_bar_set_toggled(open);
+        }
+    }
+
     fn subscription(&self) -> Subscription<Self::Message> {
         if self.demo {
             return Subscription::none();
@@ -347,6 +386,10 @@ impl Application for App {
                 self.endpoint_index = index;
                 self.model_index = 0;
                 self.model_status = "Looking up models…".into();
+                self.models_error.clear();
+                self.models_error_expanded = false;
+                self.models_failed = false;
+                self.models_dismissed = false;
                 if self.demo {
                     cosmic::task::none()
                 } else {
@@ -362,6 +405,17 @@ impl Application for App {
                 }
                 cosmic::task::none()
             }
+            Message::Harness(index) => {
+                let previous = self.active_id();
+                self.nav_model.activate_position(index as u16);
+                if previous != self.active_id() {
+                    self.stop_harness();
+                    if !self.demo {
+                        self.harness_status = "Idle".into();
+                    }
+                }
+                self.update_title()
+            }
             Message::ToggleReasoning => {
                 self.reasoning_open = !self.reasoning_open;
                 cosmic::task::none()
@@ -369,8 +423,26 @@ impl Application for App {
             Message::AutoStop(value) => {
                 self.config.auto_stop_server = value;
                 if let Err(err) = config::write_auto_stop(&self.config_dir, value) {
-                    self.banner = err;
+                    self.set_banner(err);
                 }
+                cosmic::task::none()
+            }
+            Message::DismissBanner => {
+                self.clear_banner();
+                cosmic::task::none()
+            }
+            Message::ToggleBanner => {
+                self.banner_expanded = !self.banner_expanded;
+                cosmic::task::none()
+            }
+            Message::DismissModels => {
+                self.models_dismissed = true;
+                self.models_error.clear();
+                self.models_error_expanded = false;
+                cosmic::task::none()
+            }
+            Message::ToggleModels => {
+                self.models_error_expanded = !self.models_error_expanded;
                 cosmic::task::none()
             }
             Message::StartServer => self.start_server(),
@@ -383,15 +455,25 @@ impl Application for App {
             Message::PollStats => self.poll_stats(),
             Message::Sample(probe) => {
                 self.poll_inflight = false;
-                self.apply_probe(probe);
-                cosmic::task::none()
+                self.apply_probe(probe)
             }
             Message::Models(models) => {
+                self.models_inflight = false;
+                self.models_failed = false;
+                self.models_dismissed = false;
+                self.models_error.clear();
+                self.models_error_expanded = false;
                 self.set_models(models);
                 cosmic::task::none()
             }
             Message::ModelsFailed(err) => {
-                self.model_status = err;
+                self.models_inflight = false;
+                self.models_failed = true;
+                self.model_status = "Models unavailable".into();
+                if !self.models_dismissed {
+                    self.models_error = err;
+                    self.models_error_expanded = false;
+                }
                 cosmic::task::none()
             }
             Message::PermissionChosen(key, option_id) => {
@@ -439,19 +521,46 @@ impl Application for App {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
+        let (width, height) = self.logical_size();
         let space = cosmic::theme::spacing();
+        let tight = height <= 700.0;
+        let gap = if tight {
+            space.space_xxs
+        } else {
+            space.space_s
+        };
+        let pad_x = if width <= SIDEBAR_BREAK {
+            space.space_xs
+        } else {
+            space.space_m
+        };
         let mut column = widget::Column::new()
-            .spacing(space.space_s)
-            .padding([space.space_xs, space.space_m])
+            .spacing(gap)
+            .padding([space.space_xxs, pad_x])
             .width(Length::Fill)
             .height(Length::Fill);
         if !self.banner.is_empty() {
-            column = column.push(widget::text::caption(&self.banner).width(Length::Fill));
+            column = column.push(notice_banner(
+                &self.banner,
+                self.banner_expanded,
+                Message::ToggleBanner,
+                Message::DismissBanner,
+            ));
         }
-        if self.demo {
+        if !self.models_error.is_empty() {
+            column = column.push(notice_banner(
+                &self.models_error,
+                self.models_error_expanded,
+                Message::ToggleModels,
+                Message::DismissModels,
+            ));
+        }
+        if self.demo && !tight {
             column = column.push(
                 widget::text::caption("Sample session. Nothing is sent to a harness or a server.")
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
             );
         }
         column = column
@@ -459,15 +568,19 @@ impl Application for App {
             .push(self.transcript())
             .push(self.reasoning_panel())
             .push(self.tool_log())
-            .push(self.composer())
-            .push(
+            .push(self.composer());
+        if !tight {
+            column = column.push(
                 widget::text::caption(format!(
                     "{}  ·  History {}",
                     self.harness_status,
                     history_label()
                 ))
-                .width(Length::Fill),
+                .width(Length::Fill)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
             );
+        }
         column.into()
     }
 }
@@ -505,6 +618,10 @@ The notes file is the source for this update. Read it first, then summarize the 
             elapsed_ms: Some(42),
             logged: true,
         });
+        self.external_up = true;
+        self.tokens_per_sec = Some(0.0);
+        self.vram = Some((4096, 8192));
+        self.banner = "could not connect to http://127.0.0.1:8080/v1/models".into();
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -553,10 +670,11 @@ The notes file is the source for this update. Read it first, then summarize the 
             .or_else(|| self.config.endpoints.first())
     }
 
-    fn refresh_models(&self) -> Task<Message> {
+    fn refresh_models(&mut self) -> Task<Message> {
         let Some(endpoint) = self.selected_endpoint() else {
             return cosmic::task::none();
         };
+        self.models_inflight = true;
         cosmic::task::future(async move {
             match crate::openai::list_models(&endpoint).await {
                 Ok(models) => Message::Models(models),
@@ -599,19 +717,19 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
         if let Some(harness) = self.active_harness() {
             if !self.demo && harness.kind == "plain" && self.selected_endpoint().is_none() {
-                self.banner = "Add an endpoint to the config file before using plain chat.".into();
+                self.set_banner("Add an endpoint to the config file before using plain chat.");
                 return cosmic::task::none();
             }
             if !self.demo && harness.kind == "acp" && harness.command.is_empty() {
-                self.banner = "This harness has no command. Set command in the config file.".into();
+                self.set_banner("This harness has no command. Set command in the config file.");
                 return cosmic::task::none();
             }
         } else if !self.demo {
-            self.banner = "Add a harness to the config file.".into();
+            self.set_banner("Add a harness to the config file.");
             return cosmic::task::none();
         }
         self.input.clear();
-        self.banner.clear();
+        self.clear_banner();
         self.permission = None;
         self.turn_active = true;
         self.live_reply.clear();
@@ -638,7 +756,7 @@ The notes file is the source for this update. Read it first, then summarize the 
 
     fn dispatch_user(&mut self, text: String) {
         let Some(tx) = &self.cmd_tx else {
-            self.banner = "The harness is not running.".into();
+            self.set_banner("The harness is not running.");
             self.turn_active = false;
             return;
         };
@@ -654,7 +772,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             })
             .is_err()
         {
-            self.banner = "The harness stopped before the message was sent.".into();
+            self.set_banner("The harness stopped before the message was sent.");
             self.turn_active = false;
         }
     }
@@ -666,7 +784,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             match self.active_harness() {
                 Some(harness) => harness.kind.clone(),
                 None => {
-                    self.banner = "Add a harness to the config file.".into();
+                    self.set_banner("Add a harness to the config file.");
                     self.turn_active = false;
                     return cosmic::task::none();
                 }
@@ -752,7 +870,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 false
             }
             AgentEvent::Error(text) => {
-                self.banner = crate::redact::redact(&text);
+                self.set_banner(crate::redact::redact(&text));
                 self.turn_active = false;
                 let startup = self.pending_prompt.take().is_some();
                 if startup {
@@ -923,7 +1041,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             return;
         }
         if let Err(err) = history::append_line(&self.history_path, value) {
-            self.banner = format!("Could not write session history: {err}");
+            self.set_banner(format!("Could not write session history: {err}"));
         }
     }
 
@@ -954,9 +1072,9 @@ The notes file is the source for this update. Read it first, then summarize the 
                 self.server = Some(child);
                 self.server_owned = true;
                 self.server_status = "starting".into();
-                self.banner.clear();
+                self.clear_banner();
             }
-            Err(err) => self.banner = err,
+            Err(err) => self.set_banner(err),
         }
         cosmic::task::none()
     }
@@ -989,7 +1107,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         })
     }
 
-    fn apply_probe(&mut self, probe: Probe) {
+    fn apply_probe(&mut self, probe: Probe) -> Task<Message> {
         self.external_up = probe.health_ok && !self.server_owned;
         if self.server_owned && probe.health_ok {
             self.server_status = "running".into();
@@ -1018,16 +1136,131 @@ The notes file is the source for this update. Read it first, then summarize the 
                 probe.vram_total_mib.unwrap_or(0),
             ));
         }
+        if should_retry_models(
+            probe.health_ok,
+            self.models_failed,
+            self.models_inflight,
+            self.demo,
+        ) {
+            self.refresh_models()
+        } else {
+            cosmic::task::none()
+        }
+    }
+
+    fn set_banner(&mut self, text: impl Into<String>) {
+        self.banner = text.into();
+        self.banner_expanded = false;
+    }
+
+    fn clear_banner(&mut self) {
+        self.banner.clear();
+        self.banner_expanded = false;
+    }
+
+    fn logical_size(&self) -> (f32, f32) {
+        if self.viewport_physical {
+            let scale = self.core.scale_factor().max(0.1);
+            (self.viewport_w / scale, self.viewport_h / scale)
+        } else {
+            (self.viewport_w, self.viewport_h)
+        }
     }
 
     fn toolbar(&self) -> Element<'_, Message> {
+        let (width, _) = self.logical_size();
+        let sidebar_open = self.core.nav_bar_active();
         let space = cosmic::theme::spacing().space_xs;
+        let mut column = widget::Column::new().spacing(space).width(Length::Fill);
+        if show_harness_row(width, sidebar_open) {
+            column = column.push(self.harness_row());
+        }
+        if stack_layout(width) {
+            column = column
+                .push(self.model_row(Length::Fill))
+                .push(self.server_row(true));
+        } else if split_server_row(width, sidebar_open) {
+            let picker_width = if width < 900.0 { 140.0 } else { 168.0 };
+            column = column
+                .push(self.model_row(Length::Fixed(picker_width)))
+                .push(self.server_row(false));
+        } else {
+            column = column.push(
+                widget::Row::new()
+                    .spacing(space)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .push(self.model_row(Length::Fixed(168.0)))
+                    .push(widget::space::horizontal())
+                    .push(self.server_row(false)),
+            );
+        }
+        column
+            .push(
+                widget::text::caption(&self.model_status)
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            )
+            .push(
+                widget::checkbox(self.config.auto_stop_server)
+                    .label("Stop the local server when a run finishes")
+                    .on_toggle(Message::AutoStop),
+            )
+            .into()
+    }
+
+    fn harness_index(&self) -> usize {
+        let Some(id) = self.active_id() else {
+            return 0;
+        };
+        self.config
+            .harnesses
+            .iter()
+            .position(|harness| harness.id == *id)
+            .unwrap_or(0)
+    }
+
+    fn harness_row(&self) -> Element<'_, Message> {
+        let labels: Vec<String> = self
+            .config
+            .harnesses
+            .iter()
+            .map(|harness| harness.label.clone())
+            .collect();
+        widget::Row::new()
+            .spacing(cosmic::theme::spacing().space_xs)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(widget::text::body("Harness"))
+            .push(dropdown_owned(
+                labels,
+                self.harness_index(),
+                Message::Harness,
+            ))
+            .into()
+    }
+
+    fn model_row(&self, width: Length) -> Element<'_, Message> {
         let endpoints = picker(
             &self.endpoint_labels,
             self.endpoint_index,
             Message::Endpoint,
+            width,
         );
-        let models = picker(&self.model_labels, self.model_index, Message::Model);
+        let models = picker(&self.model_labels, self.model_index, Message::Model, width);
+        widget::Row::new()
+            .spacing(cosmic::theme::spacing().space_xs)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(widget::text::body("Model"))
+            .push(endpoints)
+            .push(models)
+            .into()
+    }
+
+    fn server_row(&self, stacked: bool) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing().space_xs;
         let start = widget::button::suggested("Start");
         let start: Element<_> = if self.can_start() {
             start.on_press(Message::StartServer).into()
@@ -1044,40 +1277,40 @@ The notes file is the source for this update. Read it first, then summarize the 
             Some(value) => format!("{value:.1} tok/s"),
             None => "— tok/s".into(),
         };
-        let vram = match self.vram {
-            Some((used, total)) => format!("VRAM {used} / {total} MiB"),
-            None => "VRAM n/a".into(),
-        };
-        let status = if self.server_owned {
-            format!("Local server: {}", self.server_status)
+        let word = if self.server_owned {
+            self.server_status.as_str()
         } else if self.external_up {
-            "Local server: running".into()
+            "running"
         } else {
-            "Local server: stopped".into()
+            "stopped"
         };
-        widget::Column::new()
+        let mut row = widget::Row::new()
             .spacing(space)
-            .push(
-                widget::Row::new()
-                    .spacing(space)
-                    .align_y(Alignment::Center)
-                    .push(widget::text::body("Model"))
-                    .push(endpoints)
-                    .push(models)
-                    .push(widget::space::horizontal())
-                    .push(widget::text::body(status))
-                    .push(widget::text::caption(rate))
-                    .push(widget::text::caption(vram))
-                    .push(start)
-                    .push(stop),
-            )
-            .push(widget::text::caption(&self.model_status))
-            .push(
-                widget::checkbox(self.config.auto_stop_server)
-                    .label("Stop the local server when a run finishes")
-                    .on_toggle(Message::AutoStop),
-            )
-            .into()
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+        if stacked {
+            let vram = match self.vram {
+                Some((used, total)) => format!("VRAM {used}/{total}"),
+                None => "VRAM n/a".into(),
+            };
+            row = row
+                .push(ellipsis_line(status_chip(word, &rate, &vram)))
+                .push(start)
+                .push(stop);
+        } else {
+            let vram = match self.vram {
+                Some((used, total)) => format!("VRAM {used} / {total} MiB"),
+                None => "VRAM n/a".into(),
+            };
+            row = row
+                .push(one_line(server_label(true, word)))
+                .push(one_line(rate))
+                .push(one_line(vram))
+                .push(widget::space::horizontal())
+                .push(start)
+                .push(stop);
+        }
+        row.into()
     }
 
     fn can_start(&self) -> bool {
@@ -1133,8 +1366,9 @@ The notes file is the source for this update. Read it first, then summarize the 
             } else {
                 self.reasoning.clone()
             };
+            let (cap, _) = panel_caps(self.logical_size().1);
             let lines = body.lines().filter(|line| !line.is_empty()).count().max(1);
-            let height = ((lines as f32) * 24.0 + 16.0).clamp(56.0, 180.0);
+            let height = ((lines as f32) * 22.0 + 8.0).clamp(40.0, cap);
             column = column.push(
                 widget::container(
                     widget::scrollable(widget::text::body(body).width(Length::Fill))
@@ -1150,6 +1384,18 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn tool_log(&self) -> Element<'_, Message> {
+        let (_, cap) = panel_caps(self.logical_size().1);
+        if cap < 56.0 {
+            let summary = match self.tools.last() {
+                Some(row) => format!("Tools · {} · {}", row.name, row.status),
+                None => "Tools · none".into(),
+            };
+            return one_line(summary);
+        }
+        let narrow = self.logical_size().0 < 900.0;
+        let name_width = if narrow { 96.0 } else { 160.0 };
+        let status_width = if narrow { 88.0 } else { 110.0 };
+        let time_width = if narrow { 64.0 } else { 80.0 };
         let mut children: Vec<Element<_>> = vec![widget::text::title4("Tools").into()];
         if self.tools.is_empty() {
             children.push(widget::text::caption("No tool calls yet.").into());
@@ -1171,7 +1417,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .spacing(cosmic::theme::spacing().space_s)
                     .push(
                         widget::text::caption(row.name.clone())
-                            .width(Length::Fixed(160.0))
+                            .width(Length::Fixed(name_width))
                             .font(iced::Font::MONOSPACE),
                     )
                     .push(
@@ -1179,13 +1425,21 @@ The notes file is the source for this update. Read it first, then summarize the 
                             .width(Length::Fill)
                             .font(iced::Font::MONOSPACE),
                     )
-                    .push(widget::text::caption(row.status.clone()).width(Length::Fixed(110.0)))
-                    .push(widget::text::caption(time).width(Length::Fixed(80.0)))
+                    .push(
+                        widget::text::caption(row.status.clone())
+                            .width(Length::Fixed(status_width))
+                            .wrapping(Wrapping::None),
+                    )
+                    .push(
+                        widget::text::caption(time)
+                            .width(Length::Fixed(time_width))
+                            .wrapping(Wrapping::None),
+                    )
                     .into(),
             );
         }
         let rows = self.tools.len().max(1).min(4);
-        let height = (32.0 + rows as f32 * 28.0).clamp(64.0, 150.0);
+        let height = (32.0 + rows as f32 * 28.0).clamp(48.0, cap);
         widget::scrollable(
             widget::column::with_children(children)
                 .spacing(cosmic::theme::spacing().space_xxs)
@@ -1355,14 +1609,148 @@ fn picker<'a>(
     labels: &'a [String],
     index: usize,
     on_select: fn(usize) -> Message,
+    width: Length,
 ) -> Element<'a, Message> {
     if labels.is_empty() {
         return widget::text::caption("none").into();
     }
     let index = index.min(labels.len() - 1);
     widget::dropdown(labels, Some(index), on_select)
-        .width(Length::Fixed(168.0))
+        .width(width)
         .into()
+}
+
+fn dropdown_owned<'a>(
+    labels: Vec<String>,
+    index: usize,
+    on_select: fn(usize) -> Message,
+) -> Element<'a, Message> {
+    if labels.is_empty() {
+        return widget::text::caption("none").into();
+    }
+    let index = index.min(labels.len() - 1);
+    widget::dropdown(labels, Some(index), on_select)
+        .width(Length::Fill)
+        .into()
+}
+
+fn one_line<'a>(text: String) -> Element<'a, Message> {
+    widget::text::caption(text).wrapping(Wrapping::None).into()
+}
+
+fn ellipsis_line<'a>(text: String) -> Element<'a, Message> {
+    widget::text::caption(text)
+        .width(Length::Fill)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .into()
+}
+
+const SIDEBAR_BREAK: f32 = 800.0;
+const STACK_BREAK: f32 = 640.0;
+const SERVER_ROW_BREAK: f32 = 1200.0;
+
+fn stack_layout(width: f32) -> bool {
+    width <= STACK_BREAK
+}
+
+fn show_harness_row(width: f32, sidebar_open: bool) -> bool {
+    stack_layout(width) || !sidebar_open
+}
+
+fn split_server_row(window_width: f32, sidebar_open: bool) -> bool {
+    let reserved = if sidebar_open { 320.0 } else { 0.0 };
+    window_width - reserved < SERVER_ROW_BREAK
+}
+
+/// `Some(open)` when the sidebar should be forced open or closed.
+fn sidebar_toggle(previous: f32, current: f32) -> Option<bool> {
+    let was_narrow = previous <= SIDEBAR_BREAK;
+    let now_narrow = current <= SIDEBAR_BREAK;
+    if was_narrow != now_narrow {
+        return Some(!now_narrow);
+    }
+    if previous > STACK_BREAK && current <= STACK_BREAK {
+        return Some(false);
+    }
+    None
+}
+
+fn server_label(full: bool, word: &str) -> String {
+    if full {
+        format!("Local server: {word}")
+    } else {
+        capitalize(word)
+    }
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn status_chip(word: &str, rate: &str, vram: &str) -> String {
+    format!("{} · {rate} · {vram}", capitalize(word))
+}
+
+fn should_retry_models(health_ok: bool, failed: bool, inflight: bool, demo: bool) -> bool {
+    health_ok && failed && !inflight && !demo
+}
+
+/// Maximum heights for the reasoning body and the tool log.
+fn panel_caps(window_height: f32) -> (f32, f32) {
+    if window_height <= 640.0 {
+        (48.0, 40.0)
+    } else if window_height <= 800.0 {
+        (80.0, 64.0)
+    } else {
+        (160.0, 120.0)
+    }
+}
+
+fn notice_banner<'a>(
+    text: &'a str,
+    expanded: bool,
+    toggle: Message,
+    dismiss: Message,
+) -> Element<'a, Message> {
+    let line = widget::text::caption(text)
+        .width(Length::Fill)
+        .wrapping(if expanded {
+            Wrapping::Word
+        } else {
+            Wrapping::None
+        })
+        .ellipsize(if expanded {
+            Ellipsize::None
+        } else {
+            Ellipsize::End(EllipsizeHeightLimit::Lines(1))
+        });
+    let body: Element<'a, Message> = if expanded {
+        widget::mouse_area(line).on_press(toggle).into()
+    } else {
+        widget::tooltip::tooltip(
+            widget::mouse_area(line).on_press(toggle),
+            widget::text::caption(text),
+            widget::tooltip::Position::Bottom,
+        )
+        .into()
+    };
+    widget::container(
+        widget::Row::new()
+            .spacing(cosmic::theme::spacing().space_xs)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(body)
+            .push(widget::button::text("Dismiss").on_press(dismiss)),
+    )
+    .class(cosmic::theme::style::Container::Card)
+    .padding([4, 8])
+    .width(Length::Fill)
+    .into()
 }
 
 fn code_block<'a>(code: String) -> Element<'a, Message> {
@@ -1371,4 +1759,57 @@ fn code_block<'a>(code: String) -> Element<'a, Message> {
         .padding(12)
         .width(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        panel_caps, should_retry_models, show_harness_row, sidebar_toggle, split_server_row,
+        stack_layout, status_chip,
+    };
+
+    #[test]
+    fn narrow_tile_stacks_and_keeps_a_single_line_chip() {
+        assert!(stack_layout(480.0));
+        assert!(stack_layout(640.0));
+        assert!(!stack_layout(641.0));
+        assert!(split_server_row(1000.0, true));
+        assert!(split_server_row(1440.0, true));
+        assert!(!split_server_row(1440.0, false));
+        assert!(show_harness_row(800.0, false));
+        assert!(show_harness_row(480.0, true));
+        assert!(!show_harness_row(1440.0, true));
+        let chip = status_chip("running", "0.0 tok/s", "VRAM 4096/8192");
+        assert_eq!(chip, "Running · 0.0 tok/s · VRAM 4096/8192");
+        assert!(!chip.contains('\n'));
+    }
+
+    #[test]
+    fn sidebar_closes_below_800_and_again_when_entering_a_tile() {
+        assert_eq!(sidebar_toggle(1000.0, 800.0), Some(false));
+        assert_eq!(sidebar_toggle(800.0, 1000.0), Some(true));
+        assert_eq!(sidebar_toggle(700.0, 480.0), Some(false));
+        assert_eq!(sidebar_toggle(480.0, 700.0), None);
+        assert_eq!(sidebar_toggle(1440.0, 1440.0), None);
+    }
+
+    #[test]
+    fn short_windows_shrink_panels_and_tall_tiles_keep_a_cap() {
+        let (reasoning, tools) = panel_caps(600.0);
+        assert!(reasoning <= 48.0);
+        assert!(tools < 56.0);
+        let (tall_reasoning, tall_tools) = panel_caps(1400.0);
+        assert!(tall_reasoning <= 160.0);
+        assert!(tall_tools <= 120.0);
+        assert!(tall_reasoning > reasoning);
+    }
+
+    #[test]
+    fn healthy_server_retries_a_failed_model_list_once() {
+        assert!(should_retry_models(true, true, false, false));
+        assert!(!should_retry_models(true, true, true, false));
+        assert!(!should_retry_models(false, true, false, false));
+        assert!(!should_retry_models(true, false, false, false));
+        assert!(!should_retry_models(true, true, false, true));
+    }
 }

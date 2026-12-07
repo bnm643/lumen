@@ -236,6 +236,15 @@ The default window is 1280×800 logical pixels, which fits a 1440p display at
 than a fixed font size, including on a 2560×1600 panel. Override the initial
 size with `lumen --geometry 1440x900`.
 
+Below 1200px the server status and Start/Stop move onto their own row, and
+VRAM stays on one line. At 800px and narrower the sidebar closes; the header
+toggle opens it again. At 640px and narrower (a tall narrow tile, down to
+about 480px) the sidebar stays closed and the main pane stacks a harness
+dropdown, full-width model pickers, and a server-status row with Start/Stop.
+Notices stay on one line until hovered or expanded. Short windows shrink the
+reasoning and tool panels so the message box stays on screen; a tall tile
+gives the extra height to the conversation.
+
 `--demo` opens a sample transcript with the reasoning panel open. It does not
 start a harness or a server.
 
