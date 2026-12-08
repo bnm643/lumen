@@ -1800,7 +1800,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             .spacing(space.space_xxs)
             .align_y(Alignment::Center)
             .width(Length::Fill)
-            .push(widget::text::title4("Threads"));
+            .push(widget::text::title4("Threads").width(Length::Fill));
         if wide_columns(width) {
             header = header
                 .push(widget::space::horizontal())
@@ -1862,12 +1862,12 @@ The notes file is the source for this update. Read it first, then summarize the 
             .spacing(space.space_xs)
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(header)
             .push(
-                widget::scrollable(list)
-                    .height(Length::Fill)
+                widget::container(header)
+                    .padding([0.0, SCROLL_GUTTER, 0.0, 2.0])
                     .width(Length::Fill),
             )
+            .push(pane_scroll(list))
             .into()
     }
 
@@ -1881,7 +1881,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             .spacing(space.space_xxs)
             .align_y(Alignment::Center)
             .width(Length::Fill)
-            .push(widget::text::title4("Harness"));
+            .push(widget::text::title4("Harness").width(Length::Fill));
         if wide_columns(width) {
             header = header
                 .push(widget::space::horizontal())
@@ -1910,9 +1910,9 @@ The notes file is the source for this update. Read it first, then summarize the 
                 self.model_index,
                 Message::Model,
             ))
-            .push(one_line_fill(self.model_status.clone()));
+            .push(wrap_line(self.model_status.clone()));
         if !self.session_model_line.is_empty() {
-            column = column.push(one_line_fill(self.session_model_line.clone()));
+            column = column.push(wrap_line(self.session_model_line.clone()));
         }
         if remote || !self.remote_line.is_empty() {
             let line = if self.remote_line.is_empty() {
@@ -1920,24 +1920,20 @@ The notes file is the source for this update. Read it first, then summarize the 
             } else {
                 format!("Remote: {}", self.remote_line)
             };
-            column = column.push(one_line_fill(line));
+            column = column.push(wrap_line(line));
         }
         column = column.push(self.server_buttons(remote));
         let (meter, warn) = self.meter_line();
-        column = column.push(
-            widget::text::caption(meter)
-                .width(Length::Fill)
-                .wrapping(Wrapping::Word),
-        );
+        column = column.push(wrap_line(meter));
         if let Some(warn) = warn {
-            column = column.push(widget::text::caption(warn).width(Length::Fill));
+            column = column.push(wrap_line(warn));
         }
         column = column
-            .push(
-                widget::checkbox(self.config.auto_stop_server)
-                    .label("Stop the local server when a run finishes")
-                    .on_toggle(Message::AutoStop),
-            )
+            .push(wrapped_check(
+                self.config.auto_stop_server,
+                "Stop the local server when a run finishes",
+                Message::AutoStop,
+            ))
             .push(
                 widget::button::standard(if self.settings_open {
                     "Hide model settings"
@@ -1950,23 +1946,20 @@ The notes file is the source for this update. Read it first, then summarize the 
         if self.settings_open {
             column = column.push(self.settings_form());
         }
-        widget::scrollable(column)
-            .height(Length::Fill)
-            .width(Length::Fill)
-            .into()
+        pane_scroll(column)
     }
 
     fn server_buttons(&self, remote: bool) -> Element<'_, Message> {
         let space = cosmic::theme::spacing().space_xxs;
         let start_label = if remote { "Start remote" } else { "Start" };
         let stop_label = if remote { "Stop remote" } else { "Stop" };
-        let start = widget::button::suggested(start_label);
+        let start = widget::button::suggested(start_label).width(Length::Fill);
         let start: Element<_> = if self.start_enabled(remote) {
             start.on_press(Message::StartServer).into()
         } else {
             start.into()
         };
-        let stop = widget::button::destructive(stop_label);
+        let stop = widget::button::destructive(stop_label).width(Length::Fill);
         let stop: Element<_> = if remote || self.server_owned {
             stop.on_press(Message::StopServer).into()
         } else {
@@ -1987,13 +1980,17 @@ The notes file is the source for this update. Read it first, then summarize the 
         } else {
             "stopped"
         };
-        widget::Row::new()
+        widget::Column::new()
             .spacing(space)
-            .align_y(Alignment::Center)
             .width(Length::Fill)
-            .push(one_line_fill(capitalize(word)))
-            .push(start)
-            .push(stop)
+            .push(wrap_line(capitalize(word)))
+            .push(
+                widget::Row::new()
+                    .spacing(space)
+                    .width(Length::Fill)
+                    .push(start)
+                    .push(stop),
+            )
             .into()
     }
 
@@ -2079,11 +2076,11 @@ The notes file is the source for this update. Read it first, then summarize the 
                 "Reasoning",
                 dropdown_owned(reasoning, self.reasoning_choice, Message::Reasoning),
             ))
-            .push(
-                widget::checkbox(self.show_reasoning)
-                    .label("Show reasoning")
-                    .on_toggle(Message::ShowReasoning),
-            )
+            .push(wrapped_check(
+                self.show_reasoning,
+                "Show reasoning",
+                Message::ShowReasoning,
+            ))
             .push(labeled(
                 "Temperature",
                 text_field(
@@ -2112,13 +2109,14 @@ The notes file is the source for this update. Read it first, then summarize the 
                 "System prompt override",
                 text_field("optional", &self.system_text, Message::SystemPrompt),
             ))
-            .push(widget::text::caption(format!(
-                "Server launch · {endpoint_label}"
-            )))
+            .push(wrap_line(format!("Server launch · {endpoint_label}")))
             .push(labeled(
                 "Context",
                 dropdown_owned(ctx_labels, self.ctx_choice.min(5), Message::Ctx),
             ));
+        if let Some(note) = self.command_ctx_note() {
+            column = column.push(wrap_line(note));
+        }
         if self.ctx_choice >= launch::CTX_PRESETS.len() {
             column = column.push(labeled(
                 "Custom context",
@@ -2134,11 +2132,11 @@ The notes file is the source for this update. Read it first, then summarize the 
                 "KV cache V",
                 dropdown_owned(caches, self.cache_v_choice.min(2), Message::CacheV),
             ))
-            .push(
-                widget::checkbox(launch.flash_attn)
-                    .label("Flash attention")
-                    .on_toggle(Message::Flash),
-            )
+            .push(wrapped_check(
+                launch.flash_attn,
+                "Flash attention",
+                Message::Flash,
+            ))
             .push(labeled(
                 "GPU layers",
                 text_field("99", &self.gpu_text, Message::GpuLayers),
@@ -2155,11 +2153,11 @@ The notes file is the source for this update. Read it first, then summarize the 
                 "Parallel slots",
                 text_field("1", &self.parallel_text, Message::Parallel),
             ))
-            .push(
-                widget::checkbox(launch.speculative)
-                    .label("Speculative decoding")
-                    .on_toggle(Message::Speculative),
-            )
+            .push(wrapped_check(
+                launch.speculative,
+                "Speculative decoding",
+                Message::Speculative,
+            ))
             .push(labeled(
                 "Vision projector",
                 dropdown_owned(visions, vision_index(&launch.vision), Message::Vision),
@@ -2168,12 +2166,16 @@ The notes file is the source for this update. Read it first, then summarize the 
                 "Port",
                 text_field("8080", &self.port_text, Message::Port),
             ))
-            .push(widget::text::caption("Command preview"))
+            .push(wrap_line("Command preview".into()))
             .push(
-                widget::container(widget::text::monotext(preview).width(Length::Fill))
-                    .class(cosmic::theme::style::Container::Card)
-                    .padding(8)
-                    .width(Length::Fill),
+                widget::container(
+                    widget::text::monotext(preview)
+                        .width(Length::Fill)
+                        .wrapping(Wrapping::WordOrGlyph),
+                )
+                .class(cosmic::theme::style::Container::Card)
+                .padding(8)
+                .width(Length::Fill),
             )
             .push(labeled(
                 "Preset",
@@ -2557,7 +2559,35 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
     }
 
+    fn launch_argv(&self) -> Vec<String> {
+        let Some(endpoint) = self.selected_endpoint() else {
+            return Vec::new();
+        };
+        if endpoint.is_remote() {
+            return endpoint.remote_command;
+        }
+        if endpoint.id == self.config.server.endpoint {
+            return self.config.server.command.clone();
+        }
+        Vec::new()
+    }
+
+    fn adopt_command_defaults(&mut self) {
+        let parsed = launch::parse_command_settings(&self.launch_argv());
+        let index = self.endpoint_index;
+        if let Some(endpoint) = self.config.endpoints.get_mut(index) {
+            launch::adopt_command(&mut endpoint.launch, &parsed);
+        }
+    }
+
+    fn command_ctx_note(&self) -> Option<String> {
+        let parsed = launch::parse_command_settings(&self.launch_argv());
+        let form = self.selected_endpoint()?.launch.ctx;
+        launch::ctx_difference(form, parsed.ctx)
+    }
+
     fn sync_launch_text(&mut self) {
+        self.adopt_command_defaults();
         let launch = self
             .selected_endpoint()
             .map(|endpoint| endpoint.launch)
@@ -3104,20 +3134,50 @@ fn one_line(text: String) -> Element<'static, Message> {
     widget::text::caption(text).wrapping(Wrapping::None).into()
 }
 
-fn one_line_fill(text: String) -> Element<'static, Message> {
-    widget::text::caption(text)
-        .width(Length::Fill)
-        .wrapping(Wrapping::None)
-        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-        .into()
-}
-
 fn labeled<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
     widget::Column::new()
         .spacing(2)
         .width(Length::Fill)
-        .push(widget::text::caption(label))
+        .push(
+            widget::text::caption(label)
+                .width(Length::Fill)
+                .wrapping(Wrapping::WordOrGlyph),
+        )
         .push(control)
+        .into()
+}
+
+/// Right padding that stays clear of the vertical scrollbar.
+const SCROLL_GUTTER: f32 = 20.0;
+
+fn pane_scroll<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::scrollable(
+        widget::container(content)
+            .padding([0.0, SCROLL_GUTTER, 8.0, 2.0])
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .into()
+}
+
+fn wrap_line(text: String) -> Element<'static, Message> {
+    widget::text::caption(text)
+        .width(Length::Fill)
+        .wrapping(Wrapping::WordOrGlyph)
+        .into()
+}
+
+fn wrapped_check<'a>(
+    checked: bool,
+    label: &'a str,
+    on_toggle: fn(bool) -> Message,
+) -> Element<'a, Message> {
+    widget::checkbox(checked)
+        .label(label)
+        .width(Length::Fill)
+        .text_wrapping(Wrapping::WordOrGlyph)
+        .on_toggle(on_toggle)
         .into()
 }
 

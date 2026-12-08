@@ -334,6 +334,215 @@ pub fn build_command(base: &[String], settings: &LaunchSettings) -> Vec<String> 
     kept
 }
 
+/// Flags read off an existing server command. Missing fields were not present.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommandSettings {
+    pub ctx: Option<u32>,
+    pub cache_k: Option<String>,
+    pub cache_v: Option<String>,
+    pub flash_attn: Option<bool>,
+    pub gpu_layers: Option<u32>,
+    pub ot: Vec<String>,
+    pub threads: Option<u32>,
+    pub parallel: Option<u32>,
+    pub speculative: Option<bool>,
+    pub vision: Option<String>,
+    pub port: Option<u16>,
+}
+
+fn take_value(argv: &[String], index: &mut usize, glued: Option<&str>) -> Option<String> {
+    if let Some(value) = glued {
+        return Some(value.to_string());
+    }
+    let next = argv.get(*index)?;
+    if is_switch(next) {
+        return None;
+    }
+    *index += 1;
+    Some(next.clone())
+}
+
+fn ctx_from_name(token: &str) -> Option<u32> {
+    let chars: Vec<char> = token.to_ascii_lowercase().chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index].is_ascii_digit() {
+            let start = index;
+            while index < chars.len() && chars[index].is_ascii_digit() {
+                index += 1;
+            }
+            if index < chars.len() && chars[index] == 'k' {
+                let number: String = chars[start..index].iter().collect();
+                if let Ok(thousands) = number.parse::<u32>() {
+                    let size = thousands.saturating_mul(1024);
+                    if CTX_PRESETS.iter().any(|(preset, _)| *preset == size) {
+                        return Some(size);
+                    }
+                }
+            }
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Read launch flags out of a server argv.
+///
+/// `--ctx-size` and `-c` win. If those are absent, a token such as
+/// `llama-64k` or `start-64k.sh` supplies the context size. `128k` is not
+/// read as `8k`.
+pub fn parse_command_settings(argv: &[String]) -> CommandSettings {
+    let mut parsed = CommandSettings::default();
+    let mut index = 0;
+    while index < argv.len() {
+        let token = &argv[index];
+        index += 1;
+        let (name, glued) = match token.split_once('=') {
+            Some((name, value)) if is_switch(name) => (name, Some(value)),
+            _ => (token.as_str(), None),
+        };
+        if !is_switch(name) {
+            continue;
+        }
+        match name {
+            "-c" | "--ctx-size" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    if let Ok(ctx) = value.parse::<u32>() {
+                        parsed.ctx = Some(ctx);
+                    }
+                }
+            }
+            "--cache-type-k" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    parsed.cache_k = Some(value);
+                }
+            }
+            "--cache-type-v" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    parsed.cache_v = Some(value);
+                }
+            }
+            "--flash-attn" | "-fa" => {
+                let value = take_value(argv, &mut index, glued);
+                parsed.flash_attn = Some(match value.as_deref() {
+                    Some("off") => false,
+                    _ => true,
+                });
+            }
+            "-ngl" | "--n-gpu-layers" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    if let Ok(layers) = value.parse::<u32>() {
+                        parsed.gpu_layers = Some(layers);
+                    }
+                }
+            }
+            "-ot" | "--override-tensor" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    parsed.ot.push(value);
+                }
+            }
+            "-t" | "--threads" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    if let Ok(threads) = value.parse::<u32>() {
+                        parsed.threads = Some(threads);
+                    }
+                }
+            }
+            "-np" | "--parallel" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    if let Ok(parallel) = value.parse::<u32>() {
+                        parsed.parallel = Some(parallel);
+                    }
+                }
+            }
+            "--spec-type" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    parsed.speculative = Some(value != "none");
+                }
+            }
+            "--mmproj-offload" => parsed.vision = Some("gpu".into()),
+            "--no-mmproj-offload" => parsed.vision = Some("cpu".into()),
+            "--port" => {
+                if let Some(value) = take_value(argv, &mut index, glued) {
+                    if let Ok(port) = value.parse::<u16>() {
+                        parsed.port = Some(port);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if parsed.ctx.is_none() {
+        parsed.ctx = argv.iter().find_map(|token| ctx_from_name(token));
+    }
+    if !parsed.ot.is_empty() {
+        parsed.ot = normalize_ot(&parsed.ot);
+    }
+    parsed
+}
+
+/// Copy command flags onto launch settings that are still the defaults.
+///
+/// A saved context size, preset, or other explicit launch field is left
+/// alone. Returns whether anything was copied.
+pub fn adopt_command(settings: &mut LaunchSettings, command: &CommandSettings) -> bool {
+    if *settings != LaunchSettings::default() || command == &CommandSettings::default() {
+        return false;
+    }
+    if let Some(ctx) = command.ctx {
+        settings.ctx = ctx;
+    }
+    if let Some(cache) = &command.cache_k {
+        settings.cache_k = cache.clone();
+    }
+    if let Some(cache) = &command.cache_v {
+        settings.cache_v = cache.clone();
+    }
+    if let Some(flash) = command.flash_attn {
+        settings.flash_attn = flash;
+    }
+    if let Some(layers) = command.gpu_layers {
+        settings.gpu_layers = layers;
+    }
+    if !command.ot.is_empty() {
+        settings.ot = command.ot.clone();
+    }
+    if let Some(threads) = command.threads {
+        settings.threads = threads;
+    }
+    if let Some(parallel) = command.parallel {
+        settings.parallel = parallel;
+    }
+    if let Some(speculative) = command.speculative {
+        settings.speculative = speculative;
+    }
+    if let Some(vision) = &command.vision {
+        settings.vision = vision.clone();
+    }
+    if let Some(port) = command.port {
+        settings.port = port;
+    }
+    true
+}
+
+/// `Some` when the form and the server command name different context sizes.
+pub fn ctx_difference(form: u32, command: Option<u32>) -> Option<String> {
+    let command = command?;
+    if form == command {
+        Some(format!(
+            "Matches the server command ({}).",
+            ctx_label(command)
+        ))
+    } else {
+        Some(format!(
+            "Server command uses {}. This form is {}.",
+            ctx_label(command),
+            ctx_label(form)
+        ))
+    }
+}
+
 pub fn command_preview(argv: &[String]) -> String {
     argv.iter()
         .map(|token| {
@@ -420,7 +629,8 @@ pub fn ssh_stop(host: &str, remote: &[String]) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_command, normalize_ot, ssh_start, ssh_stop, vram_hot, LaunchSettings, RequestParams,
+        adopt_command, build_command, normalize_ot, parse_command_settings, ssh_start, ssh_stop,
+        vram_hot, LaunchSettings, RequestParams,
     };
 
     #[test]
@@ -530,6 +740,31 @@ mod tests {
             part[0] == "pkill" && part[1] == "-TERM" && part[2] == "-x" && part[3] == "llama-server"
         }));
         assert!(ssh_start("bad host", &["llama-server".into()]).is_err());
+    }
+
+    #[test]
+    fn command_context_fills_a_default_form_and_reads_a_64k_script() {
+        let flagged = parse_command_settings(&[
+            "llama-server".into(),
+            "--ctx-size".into(),
+            "65536".into(),
+            "--port".into(),
+            "8091".into(),
+        ]);
+        assert_eq!(flagged.ctx, Some(65536));
+        assert_eq!(flagged.port, Some(8091));
+        let script = parse_command_settings(&["llama-64k.sh".into()]);
+        assert_eq!(script.ctx, Some(65536));
+        assert_eq!(
+            parse_command_settings(&["run-128k".into()]).ctx,
+            Some(131072)
+        );
+        let mut settings = LaunchSettings::default();
+        assert!(adopt_command(&mut settings, &script));
+        assert_eq!(settings.ctx, 65536);
+        settings.ctx = 8192;
+        assert!(!adopt_command(&mut settings, &flagged));
+        assert_eq!(settings.ctx, 8192);
     }
 
     #[test]

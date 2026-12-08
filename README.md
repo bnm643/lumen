@@ -262,7 +262,11 @@ the same fields on the prompt `_meta` when the harness reads them. The launch
 group (context size, KV cache types, flash attention, GPU layers, CPU expert
 offload, threads, parallel slots, speculative decoding, vision projector,
 port) rebuilds the llama-server command. Unknown flags in the base command
-stay in place. A read-only preview shows the result. **Apply and restart**
+stay in place. A read-only preview shows the result. When the launch
+settings are still the defaults, the form takes a context size from the
+server command (`--ctx-size`, `-c`, or a name such as `llama-64k`). If the
+form and the command disagree, the panel says which size each one uses.
+**Apply and restart**
 asks again when a run is active, then stops and relaunches. Named presets
 (the example includes Fast 32K and Quality 64K) are stored in `config.toml`.
 VRAM and tokens/sec sit beside the controls. At or above 95% of VRAM the line
