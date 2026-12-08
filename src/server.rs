@@ -109,6 +109,52 @@ fn completed_stop(stop_reason: &str) -> bool {
 }
 
 pub const LOCAL_SERVER_DOWN: &str = "Local server not running";
+pub use crate::launch::REMOTE_UNREACHABLE;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteHealth {
+    pub ok: bool,
+    pub latency_ms: u128,
+    pub message: String,
+}
+
+/// `/health` for an endpoint that may be on another machine.
+pub async fn check_remote(base_url: &str) -> RemoteHealth {
+    let started = std::time::Instant::now();
+    let url = match origin(base_url) {
+        Ok(root) => format!("{root}/health"),
+        Err(_) => {
+            return RemoteHealth {
+                ok: false,
+                latency_ms: 0,
+                message: REMOTE_UNREACHABLE.into(),
+            };
+        }
+    };
+    let result = tokio::time::timeout(
+        Duration::from_millis(1500),
+        crate::http_client::get_text(&url, None, Duration::from_millis(1200)),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis();
+    match result {
+        Ok(Ok(body)) if !body.to_ascii_lowercase().contains("unhealthy") => RemoteHealth {
+            ok: true,
+            latency_ms,
+            message: format!("{latency_ms} ms"),
+        },
+        Ok(Ok(_)) => RemoteHealth {
+            ok: false,
+            latency_ms,
+            message: "unhealthy".into(),
+        },
+        _ => RemoteHealth {
+            ok: false,
+            latency_ms,
+            message: REMOTE_UNREACHABLE.into(),
+        },
+    }
+}
 
 /// Poll `/health` until it succeeds or `timeout` elapses.
 pub async fn wait_for_health(base_url: &str, timeout: Duration) -> Result<(), String> {
@@ -235,8 +281,8 @@ fn query_vram() -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        local_send_gate, parse_nvidia_csv, parse_predicted_total, should_auto_stop,
-        wait_for_health, LocalGate, LOCAL_SERVER_DOWN,
+        check_remote, local_send_gate, parse_nvidia_csv, parse_predicted_total, should_auto_stop,
+        wait_for_health, LocalGate, LOCAL_SERVER_DOWN, REMOTE_UNREACHABLE,
     };
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -318,5 +364,32 @@ llamacpp:tokens_predicted_total 1520
         .await
         .unwrap_err();
         assert_eq!(err, LOCAL_SERVER_DOWN);
+    }
+
+    #[tokio::test]
+    async fn remote_health_reports_latency_or_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let body = "{\"status\":\"ok\"}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        let health = check_remote(&format!("http://127.0.0.1:{port}/v1")).await;
+        assert!(health.ok, "{}", health.message);
+        assert!(health.message.ends_with("ms"));
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let down = check_remote(&format!("http://127.0.0.1:{closed_port}/v1")).await;
+        assert!(!down.ok);
+        assert_eq!(down.message, REMOTE_UNREACHABLE);
     }
 }

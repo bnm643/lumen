@@ -8,6 +8,7 @@
 use crate::config::{bearer, EndpointConfig};
 use crate::events::{summarize_json, truncate, AgentEvent};
 use crate::http_client::{exchange, get_text, join_url};
+use crate::launch::RequestParams;
 use crate::redact::redact;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -72,20 +73,62 @@ pub fn parse_model_list(text: &str) -> Result<Vec<String>, String> {
     Ok(models)
 }
 
+pub fn completion_body(model: &str, messages: &[ChatMessage], params: &RequestParams) -> Value {
+    let mut messages: Vec<ChatMessage> = messages.to_vec();
+    if let Some(prompt) = params.system_override() {
+        if messages
+            .first()
+            .is_some_and(|message| message.role == "system")
+        {
+            messages[0].content = prompt.to_string();
+        } else {
+            messages.insert(
+                0,
+                ChatMessage {
+                    role: "system".into(),
+                    content: prompt.to_string(),
+                },
+            );
+        }
+    }
+    let mut body = json!({
+        "model": model,
+        "stream": true,
+        "messages": messages.iter().map(ChatMessage::to_json).collect::<Vec<_>>(),
+    });
+    if let Some(effort) = params.reasoning_value() {
+        body["reasoning_effort"] = json!(effort);
+        body["chat_template_kwargs"] = json!({"reasoning_effort": effort});
+    }
+    if let Some(value) = params.temperature {
+        body["temperature"] = json!(value);
+    }
+    if let Some(value) = params.top_p {
+        body["top_p"] = json!(value);
+    }
+    if let Some(value) = params.top_k {
+        body["top_k"] = json!(value);
+    }
+    if let Some(value) = params.min_p {
+        body["min_p"] = json!(value);
+    }
+    if let Some(value) = params.max_tokens {
+        body["max_tokens"] = json!(value);
+    }
+    body
+}
+
 pub async fn stream_chat(
     endpoint: &EndpointConfig,
     model: &str,
     messages: &[ChatMessage],
+    params: &RequestParams,
     on_event: &mut (dyn FnMut(AgentEvent) + Send),
 ) -> Result<ChatTurn, String> {
     let token = bearer(endpoint)?;
     let url = join_url(&endpoint.base_url, "chat/completions");
-    let payload = serde_json::to_vec(&json!({
-        "model": model,
-        "stream": true,
-        "messages": messages.iter().map(ChatMessage::to_json).collect::<Vec<_>>(),
-    }))
-    .map_err(|err| err.to_string())?;
+    let payload = serde_json::to_vec(&completion_body(model, messages, params))
+        .map_err(|err| err.to_string())?;
 
     let mut parser = SseParser::default();
     let mut raw = Vec::new();
@@ -357,13 +400,48 @@ mod tests {
             id: "inkling".into(),
             label: "Inkling".into(),
             base_url: format!("http://127.0.0.1:{port}/v1"),
-            api_key_env: None,
-            default_model: None,
+            ..EndpointConfig::fallback()
         };
         let models = list_models(&endpoint).await.unwrap();
         assert_eq!(models, vec!["inkling".to_string()]);
 
         let mut events = Vec::new();
+        let mut params = crate::launch::RequestParams::default();
+        params.reasoning = "low".into();
+        params.temperature = Some(0.4);
+        params.top_p = Some(0.9);
+        params.top_k = Some(40);
+        params.min_p = Some(0.05);
+        params.max_tokens = Some(256);
+        params.system_prompt = "Be brief.".into();
+        let body = super::completion_body(
+            "inkling",
+            &[crate::openai::ChatMessage {
+                role: "user".into(),
+                content: "Read the notes.".into(),
+            }],
+            &params,
+        );
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "low");
+        assert!((body["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-5);
+        assert!((body["top_p"].as_f64().unwrap() - 0.9).abs() < 1e-5);
+        assert_eq!(body["top_k"], 40);
+        assert!((body["min_p"].as_f64().unwrap() - 0.05).abs() < 1e-5);
+        assert_eq!(body["max_tokens"], 256);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "Be brief.");
+        let off = super::completion_body(
+            "inkling",
+            &[crate::openai::ChatMessage {
+                role: "user".into(),
+                content: "Hi".into(),
+            }],
+            &crate::launch::RequestParams::default(),
+        );
+        assert!(off.get("reasoning_effort").is_none());
+        assert!(off.get("chat_template_kwargs").is_none());
+
         let turn = stream_chat(
             &endpoint,
             "inkling",
@@ -371,6 +449,7 @@ mod tests {
                 role: "user".into(),
                 content: "Read the notes.".into(),
             }],
+            &crate::launch::RequestParams::default(),
             &mut |event| events.push(event),
         )
         .await

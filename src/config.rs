@@ -3,6 +3,7 @@
 //! `~/.config/agent-viewer/config.toml`, or `$XDG_CONFIG_HOME/agent-viewer/config.toml`.
 
 use crate::history::home_dir;
+use crate::launch::{LaunchSettings, Preset};
 use crate::redact::redact;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -38,7 +39,11 @@ pub struct Config {
     #[serde(default)]
     pub harnesses: Vec<HarnessConfig>,
     /// `[harness.<id>]` overlays, merged into `harnesses` by id.
-    #[serde(default, rename = "harness")]
+    #[serde(
+        default,
+        rename = "harness",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub harness_overlay: BTreeMap<String, HarnessOverlay>,
 }
 
@@ -67,6 +72,18 @@ pub struct EndpointConfig {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub default_model: Option<String>,
+    /// True for a machine reached over the network, including a tailnet host.
+    #[serde(default)]
+    pub remote: bool,
+    /// `user@host` or a hostname. OpenSSH uses the local keys. No password.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh_host: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_command: Vec<String>,
+    #[serde(default)]
+    pub launch: LaunchSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<Preset>,
 }
 
 impl EndpointConfig {
@@ -77,7 +94,22 @@ impl EndpointConfig {
             base_url: "http://127.0.0.1:8080/v1".into(),
             api_key_env: None,
             default_model: None,
+            remote: false,
+            ssh_host: String::new(),
+            remote_command: Vec::new(),
+            launch: LaunchSettings::default(),
+            presets: Vec::new(),
         }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        if self.remote {
+            return true;
+        }
+        let Ok(url) = crate::http_client::parse_http_url(&self.base_url) else {
+            return false;
+        };
+        !matches!(url.host.as_str(), "127.0.0.1" | "localhost" | "::1")
     }
 }
 
@@ -154,6 +186,13 @@ pub fn load(dir: &Path) -> Result<Config, String> {
         config.auto_stop_server = value;
     }
     Ok(config)
+}
+
+pub fn save(dir: &Path, config: &Config) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    let text = toml::to_string_pretty(config)
+        .map_err(|err| redact(&format!("could not write config: {err}")))?;
+    fs::write(dir.join("config.toml"), text).map_err(|err| err.to_string())
 }
 
 pub fn write_auto_stop(dir: &Path, value: bool) -> Result<(), String> {
@@ -239,6 +278,57 @@ mod tests {
             .command
             .iter()
             .any(|part| part.contains("/path/to/")));
+        assert!(config.endpoints.iter().any(|item| item.presets.len() == 2));
+        assert!(config.endpoints.iter().any(|item| item.is_remote()));
+    }
+
+    #[test]
+    fn presets_round_trip_through_toml() {
+        let text = r#"
+[[endpoints]]
+id = "inkling"
+label = "Inkling"
+base_url = "http://127.0.0.1:8080/v1"
+
+[[endpoints.presets]]
+name = "Fast 32K"
+ctx = 32768
+cache_k = "q8_0"
+cache_v = "q4_0"
+flash_attn = true
+gpu_layers = 99
+ot = ["exps=CPU"]
+threads = 8
+parallel = 1
+speculative = false
+vision = "off"
+port = 8080
+
+[[endpoints.presets]]
+name = "Quality 64K"
+ctx = 65536
+cache_k = "f16"
+cache_v = "f16"
+flash_attn = true
+gpu_layers = 99
+ot = []
+threads = 8
+parallel = 1
+speculative = true
+vision = "gpu"
+port = 8080
+"#;
+        let config = Config::parse(text).unwrap();
+        let presets = &config.endpoints[0].presets;
+        assert_eq!(presets[0].name, "Fast 32K");
+        assert_eq!(presets[0].settings.ctx, 32768);
+        assert_eq!(presets[0].settings.ot, vec!["exps=CPU".to_string()]);
+        assert_eq!(presets[1].name, "Quality 64K");
+        assert!(presets[1].settings.speculative);
+        assert_eq!(presets[1].settings.vision, "gpu");
+        let raw = toml::to_string(&config).unwrap();
+        let again = Config::parse(&raw).unwrap();
+        assert_eq!(again.endpoints[0].presets, presets.clone());
     }
 
     #[test]

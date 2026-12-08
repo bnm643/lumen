@@ -13,6 +13,7 @@ pub enum PromptCmd {
         text: String,
         model: String,
         endpoint: crate::config::EndpointConfig,
+        request: crate::launch::RequestParams,
     },
     Cancel,
     Shutdown,

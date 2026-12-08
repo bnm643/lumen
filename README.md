@@ -146,7 +146,9 @@ total memory. Tokens/sec is the change in `llamacpp:tokens_predicted_total`
 
 ## Harnesses
 
-The sidebar is the harness picker. Each entry is a `[[harnesses]]` table.
+The right column is the harness picker. It lists every `[[harnesses]]` entry
+(Grok Build, Hermes, Plain chat, and any others in the config). Each entry is
+a `[[harnesses]]` table.
 `kind` selects a driver:
 
 | kind | Behavior |
@@ -234,36 +236,62 @@ Plain chat streams the selected model and renders `reasoning_content`,
 are shown in the tool log with status `proposed`. Nothing is executed: there
 is no harness behind this mode.
 
-The model dropdown lists endpoints from the config file. Choosing one calls
-`GET /v1/models` on that base URL. Add Ollama, or another OpenAI-compatible
-server, as another `[[endpoints]]` entry. Only `http://` URLs are used, and
-redirects are not followed.
+The model dropdown lists every endpoint, grouped as `Label / model`. Choosing
+a model selects that endpoint. Lumen calls `GET /v1/models` on each base URL.
+Add Ollama, or another OpenAI-compatible server, as another `[[endpoints]]`
+entry. Only `http://` URLs are used, and redirects are not followed.
+
+A remote endpoint sets `remote = true`, `ssh_host`, and `remote_command`.
+Health is `GET /health` on that host, and the picker shows the round-trip in
+milliseconds. If the host cannot be reached, the line is `remote unreachable`.
+**Start remote** and **Stop remote** use OpenSSH with the keys already on
+this machine (`BatchMode=yes`, no password). Stop signals only the remote
+program name (`pkill -TERM -x`), not a shell. The example uses
+`media-box.tailnet`.
+
+The same column has **Model settings**. The next-message group (reasoning
+effort, show or hide reasoning, temperature, top p, top k, min p, max output
+tokens, system prompt) is sent on the following prompt and does not restart
+the server. Reasoning effort is sent as `reasoning_effort` and as
+`chat_template_kwargs.reasoning_effort`. Off omits both. ACP harnesses receive
+the same fields on the prompt `_meta` when the harness reads them. The launch
+group (context size, KV cache types, flash attention, GPU layers, CPU expert
+offload, threads, parallel slots, speculative decoding, vision projector,
+port) rebuilds the llama-server command. Unknown flags in the base command
+stay in place. A read-only preview shows the result. **Apply and restart**
+asks again when a run is active, then stops and relaunches. Named presets
+(the example includes Fast 32K and Quality 64K) are stored in `config.toml`.
+VRAM and tokens/sec sit beside the controls. At or above 95% of VRAM the line
+adds `VRAM over 95%`.
 
 ## Window
 
-- **Sidebar** — harnesses from the config file.
-- **Model** — endpoint, then the ids returned by `/v1/models`.
-- **Transcript** — your messages and the assistant reply. Replies are
-  rendered as Markdown. Fenced code uses a monospace font.
-- **Reasoning** — a collapsible panel. It shows the current turn's streamed
-  reasoning (`agent_thought_chunk` on ACP, reasoning deltas on plain chat).
-- **Tools** — name, a short argument summary, status, and elapsed time.
-- **Local server** — Start / Stop for `[server].command`, plus tokens/sec and
-  VRAM when those probes succeed.
+Three columns:
+
+- **Threads** (left) — **New thread**, then conversations newest first. Each
+  row shows the harness and the model. Click a row to switch. A turn in
+  progress has to finish or be stopped before the list changes. Threads are
+  remembered in `threads.json` next to the session files. `--demo` does not
+  write that file.
+- **Conversation** (center) — the transcript, the reasoning panel, the tool
+  log, and the message box. Replies are rendered as Markdown. Fenced code
+  uses a monospace font.
+- **Harness** (right) — the harness first (every entry in the config), then
+  the model grouped by endpoint, then server start/stop, VRAM, tokens/sec,
+  and model settings.
 
 The default window is 1280×800 logical pixels, which fits a 1440p display at
-100% scale. Resize freely; the layout uses the desktop theme's spacing rather
-than a fixed font size, including on a 2560×1600 panel. Override the initial
-size with `lumen --geometry 1440x900`.
+100% scale and shows all three columns. Resize freely; the layout uses the
+desktop theme's spacing rather than a fixed font size, including on a
+2560×1600 panel. Override the initial size with `lumen --geometry 1440x900`.
 
-Below 1200px the server status and Start/Stop move onto their own row, and
-VRAM stays on one line. At 800px and narrower the sidebar closes; the header
-toggle opens it again. At 640px and narrower (a tall narrow tile, down to
-about 480px) the sidebar stays closed and the main pane stacks a harness
-dropdown, full-width model pickers, and a server-status row with Start/Stop.
-Notices stay on one line until hovered or expanded. Short windows shrink the
-reasoning and tool panels so the message box stays on screen; a tall tile
-gives the extra height to the conversation.
+At 1280px and wider, **Hide** on a side column closes it and a button in the
+conversation opens it again. Below 1100px (a narrow laptop, down to about
+480px) the columns collapse to one pane. **Threads**, **Conversation**, and
+**Harness** across the top switch panes, so the picker and the thread list
+stay reachable. Notices stay on one line until hovered or expanded. Short
+windows shrink the reasoning and tool panels so the message box stays on
+screen; a tall tile gives the extra height to the conversation.
 
 `--demo` opens a sample transcript with the reasoning panel open. It does not
 start a harness or a server.
@@ -279,7 +307,8 @@ Each launch appends JSONL under:
 or `$XDG_DATA_HOME/agent-viewer/sessions/` when that variable is set. Lines
 are `user`, `reasoning`, `assistant`, `tool`, and `error` records. An
 `error` record includes the message and the harness stderr tail, so a failed
-run is not stored as only the user's message. `--demo` does not write
+run is not stored as only the user's message. The thread list is
+`threads.json` in the same `agent-viewer` directory. `--demo` does not write
 history.
 
 If a harness exits before it answers, the conversation shows that error and

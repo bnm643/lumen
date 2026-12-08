@@ -43,10 +43,55 @@ base_url = "http://127.0.0.1:8080/v1"
 # api_key_env = "LLAMA_API_KEY"
 # default_model = "local"
 
+# Named launch presets for this endpoint. Save in the window writes the same
+# shape. Comments in a hand-edited file are dropped when a preset is saved.
+[[endpoints.presets]]
+name = "Fast 32K"
+ctx = 32768
+cache_k = "q8_0"
+cache_v = "q8_0"
+flash_attn = true
+gpu_layers = 99
+ot = ["exps=CPU"]
+threads = 8
+parallel = 1
+speculative = false
+vision = "off"
+port = 8080
+
+[[endpoints.presets]]
+name = "Quality 64K"
+ctx = 65536
+cache_k = "f16"
+cache_v = "f16"
+flash_attn = true
+gpu_layers = 99
+ot = []
+threads = 8
+parallel = 1
+speculative = true
+vision = "gpu"
+port = 8080
+
 [[endpoints]]
 id = "ollama"
 label = "Ollama"
 base_url = "http://127.0.0.1:11434/v1"
+
+# A server on another machine. Health is GET /health. Start and Stop use
+# OpenSSH with the keys already on this machine (BatchMode, no password).
+[[endpoints]]
+id = "media"
+label = "Media box"
+base_url = "http://media-box.tailnet:8091/v1"
+remote = true
+ssh_host = "media-box"
+remote_command = [
+  "llama-server",
+  "--host", "127.0.0.1",
+  "--port", "8091",
+  "-m", "/path/to/model.gguf",
+]
 
 # Harnesses
 #

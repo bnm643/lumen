@@ -6,13 +6,15 @@
 use crate::config::{self, Config, EndpointConfig, HarnessConfig};
 use crate::events::{AgentEvent, PermissionOption, PromptCmd, SessionLaunch};
 use crate::history::{self, history_label};
-use crate::server::{self, LocalGate, Probe, LOCAL_SERVER_DOWN};
+use crate::launch::{self, LaunchSettings, Preset, RequestParams};
+use crate::server::{self, LocalGate, Probe, RemoteHealth, LOCAL_SERVER_DOWN, REMOTE_UNREACHABLE};
 use cosmic::app::{Settings, Task};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{Alignment, Length, Size, Subscription};
 use cosmic::widget::nav_bar;
 use cosmic::{executor, iced, widget, Application, ApplicationExt, Core, Element};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::process::Child;
@@ -95,15 +97,18 @@ Config:
     );
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Exchange {
     harness: String,
     user: String,
     assistant: String,
     error: String,
     stderr: String,
+    #[serde(default)]
     stderr_open: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ToolRow {
     id: String,
     name: String,
@@ -111,7 +116,30 @@ struct ToolRow {
     status: String,
     result: String,
     elapsed_ms: Option<u128>,
+    #[serde(default)]
     logged: bool,
+}
+
+/// One conversation. The left column lists these, newest first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Thread {
+    id: u64,
+    title: String,
+    harness: String,
+    model: String,
+    updated: u64,
+    exchanges: Vec<Exchange>,
+    #[serde(default)]
+    reasoning: String,
+    #[serde(default)]
+    tools: Vec<ToolRow>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Threads,
+    Center,
+    Picker,
 }
 
 struct PermissionUi {
@@ -196,6 +224,39 @@ struct App {
     starter: Option<Arc<Mutex<Option<StartPack>>>>,
     gen: u64,
     permission: Option<PermissionUi>,
+    threads: Vec<Thread>,
+    thread_id: u64,
+    next_thread: u64,
+    clock: u64,
+    pane: Pane,
+    left_open: bool,
+    right_open: bool,
+    settings_open: bool,
+    models_by_endpoint: Vec<Vec<String>>,
+    choice_endpoint: Vec<usize>,
+    choice_model: Vec<usize>,
+    remote_line: String,
+    reasoning_choice: usize,
+    show_reasoning: bool,
+    temperature_text: String,
+    top_p_text: String,
+    top_k_text: String,
+    min_p_text: String,
+    max_tokens_text: String,
+    system_text: String,
+    ctx_choice: usize,
+    ctx_custom: String,
+    cache_k_choice: usize,
+    cache_v_choice: usize,
+    gpu_text: String,
+    ot_text: String,
+    threads_text: String,
+    parallel_text: String,
+    port_text: String,
+    preset_index: usize,
+    preset_name: String,
+    restart_armed: bool,
+    relaunch: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -203,7 +264,6 @@ enum Message {
     Input(String),
     Send,
     Cancel,
-    Endpoint(usize),
     Model(usize),
     Harness(usize),
     ToggleReasoning,
@@ -212,17 +272,57 @@ enum Message {
     StopServer,
     ServerStopped,
     PollStats,
-    Sample(Probe),
-    Models(Vec<String>),
-    ModelsFailed(String),
+    Sample {
+        probe: Probe,
+        remote: Option<RemoteHealth>,
+    },
     DismissBanner,
     ToggleBanner,
     DismissModels,
     ToggleModels,
     ToggleStderr(usize),
     HealthWait(Result<(), String>),
-    Agent { gen: u64, event: Option<AgentEvent> },
+    Agent {
+        gen: u64,
+        event: Option<AgentEvent>,
+    },
     PermissionChosen(u64, String),
+    NewThread,
+    OpenThread(u64),
+    ShowPane(u8),
+    ToggleLeft,
+    ToggleRight,
+    ToggleSettings,
+    Reasoning(usize),
+    ShowReasoning(bool),
+    Temperature(String),
+    TopP(String),
+    TopK(String),
+    MinP(String),
+    MaxTokens(String),
+    SystemPrompt(String),
+    Ctx(usize),
+    CtxCustom(String),
+    CacheK(usize),
+    CacheV(usize),
+    Flash(bool),
+    GpuLayers(String),
+    Ot(String),
+    LaunchThreads(String),
+    Parallel(String),
+    Speculative(bool),
+    Vision(usize),
+    Port(String),
+    Preset(usize),
+    LoadPreset,
+    PresetName(String),
+    SavePreset,
+    ApplyRestart,
+    ModelLists(Vec<(usize, Result<Vec<String>, String>)>),
+    RemoteDone {
+        started: bool,
+        result: Result<(), String>,
+    },
 }
 
 impl Application for App {
@@ -329,14 +429,58 @@ impl Application for App {
             starter: None,
             gen: 0,
             permission: None,
+            threads: Vec::new(),
+            thread_id: 0,
+            next_thread: 1,
+            clock: 1,
+            pane: Pane::Center,
+            left_open: true,
+            right_open: true,
+            settings_open: true,
+            models_by_endpoint: Vec::new(),
+            choice_endpoint: Vec::new(),
+            choice_model: Vec::new(),
+            remote_line: String::new(),
+            reasoning_choice: 0,
+            show_reasoning: true,
+            temperature_text: String::new(),
+            top_p_text: String::new(),
+            top_k_text: String::new(),
+            min_p_text: String::new(),
+            max_tokens_text: String::new(),
+            system_text: String::new(),
+            ctx_choice: 2,
+            ctx_custom: "32768".into(),
+            cache_k_choice: 1,
+            cache_v_choice: 1,
+            gpu_text: "99".into(),
+            ot_text: String::new(),
+            threads_text: "8".into(),
+            parallel_text: "1".into(),
+            port_text: "8080".into(),
+            preset_index: 0,
+            preset_name: String::new(),
+            restart_armed: false,
+            relaunch: None,
         };
+        app.models_by_endpoint = app
+            .config
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                vec![endpoint
+                    .default_model
+                    .clone()
+                    .unwrap_or_else(|| "local".into())]
+            })
+            .collect();
         if flags.demo {
-            app.model_labels = vec!["inkling".into()];
             app.load_sample();
+        } else {
+            app.load_threads();
         }
-        if flags.width <= SIDEBAR_BREAK {
-            app.core.nav_bar_set_toggled(false);
-        }
+        app.rebuild_choices();
+        app.sync_launch_text();
         let title = app.update_title();
         let models = if flags.demo {
             cosmic::task::none()
@@ -347,7 +491,7 @@ impl Application for App {
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
-        Some(&self.nav_model)
+        None
     }
 
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Self::Message> {
@@ -365,14 +509,9 @@ impl Application for App {
     }
 
     fn on_window_resize(&mut self, _id: cosmic::iced::window::Id, width: f32, height: f32) {
-        let previous = self.logical_size();
         self.viewport_w = width;
         self.viewport_h = height;
         self.viewport_physical = true;
-        let current = self.logical_size();
-        if let Some(open) = sidebar_toggle(previous.0, current.0) {
-            self.core.nav_bar_set_toggled(open);
-        }
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -395,27 +534,18 @@ impl Application for App {
                 }
                 cosmic::task::none()
             }
-            Message::Endpoint(index) => {
-                self.endpoint_index = index;
-                self.model_index = 0;
-                self.model_status = "Looking up models…".into();
-                self.models_error.clear();
-                self.models_error_expanded = false;
-                self.models_failed = false;
-                self.models_dismissed = false;
-                if self.demo {
-                    cosmic::task::none()
-                } else {
-                    self.refresh_models()
-                }
-            }
             Message::Model(index) => {
                 self.model_index = index;
-                if let Some(label) = self.endpoint_labels.get(self.endpoint_index) {
-                    if let Some(model) = self.model_labels.get(index) {
-                        self.model_status = format!("{label} · {model}");
+                if let Some(&endpoint) = self.choice_endpoint.get(index) {
+                    let changed = endpoint != self.endpoint_index;
+                    self.endpoint_index = endpoint;
+                    if changed {
+                        self.sync_launch_text();
+                        self.remote_line.clear();
                     }
                 }
+                self.note_model_status();
+                self.touch_thread_meta();
                 cosmic::task::none()
             }
             Message::Harness(index) => {
@@ -427,6 +557,7 @@ impl Application for App {
                         self.harness_status = "Idle".into();
                     }
                 }
+                self.touch_thread_meta();
                 self.update_title()
             }
             Message::ToggleReasoning => {
@@ -493,35 +624,25 @@ impl Application for App {
                 }
             }
             Message::StartServer => self.start_server(),
-            Message::StopServer => self.spawn_stop(),
+            Message::StopServer => self.stop_selected(),
             Message::ServerStopped => {
                 self.server_status = "stopped".into();
                 self.server_owned = false;
-                cosmic::task::none()
+                if let Some(argv) = self.relaunch.take() {
+                    self.spawn_built(argv)
+                } else {
+                    cosmic::task::none()
+                }
             }
             Message::PollStats => self.poll_stats(),
-            Message::Sample(probe) => {
+            Message::Sample { probe, remote } => {
                 self.poll_inflight = false;
-                self.apply_probe(probe)
-            }
-            Message::Models(models) => {
-                self.models_inflight = false;
-                self.models_failed = false;
-                self.models_dismissed = false;
-                self.models_error.clear();
-                self.models_error_expanded = false;
-                self.set_models(models);
-                cosmic::task::none()
-            }
-            Message::ModelsFailed(err) => {
-                self.models_inflight = false;
-                self.models_failed = true;
-                self.model_status = "Models unavailable".into();
-                if !self.models_dismissed {
-                    self.models_error = err;
-                    self.models_error_expanded = false;
+                if let Some(health) = remote {
+                    self.remote_line = health.message;
+                } else {
+                    self.remote_line.clear();
                 }
-                cosmic::task::none()
+                self.apply_probe(probe)
             }
             Message::PermissionChosen(key, option_id) => {
                 if let Some(tx) = &self.cmd_tx {
@@ -531,6 +652,184 @@ impl Application for App {
                     });
                 }
                 self.permission = None;
+                cosmic::task::none()
+            }
+            Message::NewThread => {
+                self.new_thread();
+                cosmic::task::none()
+            }
+            Message::OpenThread(id) => {
+                self.open_thread(id);
+                cosmic::task::none()
+            }
+            Message::ShowPane(index) => {
+                self.pane = match index {
+                    0 => Pane::Threads,
+                    2 => Pane::Picker,
+                    _ => Pane::Center,
+                };
+                cosmic::task::none()
+            }
+            Message::ToggleLeft => {
+                self.left_open = !self.left_open;
+                cosmic::task::none()
+            }
+            Message::ToggleRight => {
+                self.right_open = !self.right_open;
+                cosmic::task::none()
+            }
+            Message::ToggleSettings => {
+                self.settings_open = !self.settings_open;
+                cosmic::task::none()
+            }
+            Message::Reasoning(index) => {
+                self.reasoning_choice = index;
+                cosmic::task::none()
+            }
+            Message::ShowReasoning(value) => {
+                self.show_reasoning = value;
+                cosmic::task::none()
+            }
+            Message::Temperature(text) => {
+                self.temperature_text = text;
+                cosmic::task::none()
+            }
+            Message::TopP(text) => {
+                self.top_p_text = text;
+                cosmic::task::none()
+            }
+            Message::TopK(text) => {
+                self.top_k_text = text;
+                cosmic::task::none()
+            }
+            Message::MinP(text) => {
+                self.min_p_text = text;
+                cosmic::task::none()
+            }
+            Message::MaxTokens(text) => {
+                self.max_tokens_text = text;
+                cosmic::task::none()
+            }
+            Message::SystemPrompt(text) => {
+                self.system_text = text;
+                cosmic::task::none()
+            }
+            Message::Ctx(index) => {
+                self.ctx_choice = index;
+                if index < launch::CTX_PRESETS.len() {
+                    let ctx = launch::CTX_PRESETS[index].0;
+                    self.ctx_custom = ctx.to_string();
+                    self.edit_launch(|launch| launch.ctx = ctx);
+                }
+                cosmic::task::none()
+            }
+            Message::CtxCustom(text) => {
+                self.ctx_custom = text;
+                if let Ok(value) = self.ctx_custom.trim().parse::<u32>() {
+                    if value > 0 {
+                        self.edit_launch(|launch| launch.ctx = value);
+                    }
+                }
+                cosmic::task::none()
+            }
+            Message::CacheK(index) => {
+                self.cache_k_choice = index;
+                let value = cache_name(index).to_string();
+                self.edit_launch(|launch| launch.cache_k = value);
+                cosmic::task::none()
+            }
+            Message::CacheV(index) => {
+                self.cache_v_choice = index;
+                let value = cache_name(index).to_string();
+                self.edit_launch(|launch| launch.cache_v = value);
+                cosmic::task::none()
+            }
+            Message::Flash(value) => {
+                self.edit_launch(|launch| launch.flash_attn = value);
+                cosmic::task::none()
+            }
+            Message::GpuLayers(text) => {
+                self.gpu_text = text;
+                if let Ok(value) = self.gpu_text.trim().parse::<u32>() {
+                    self.edit_launch(|launch| launch.gpu_layers = value);
+                }
+                cosmic::task::none()
+            }
+            Message::Ot(text) => {
+                self.ot_text = text;
+                let ot = launch::parse_ot_list(&self.ot_text);
+                self.edit_launch(|launch| launch.ot = ot);
+                cosmic::task::none()
+            }
+            Message::LaunchThreads(text) => {
+                self.threads_text = text;
+                if let Ok(value) = self.threads_text.trim().parse::<u32>() {
+                    self.edit_launch(|launch| launch.threads = value);
+                }
+                cosmic::task::none()
+            }
+            Message::Parallel(text) => {
+                self.parallel_text = text;
+                if let Ok(value) = self.parallel_text.trim().parse::<u32>() {
+                    self.edit_launch(|launch| launch.parallel = value);
+                }
+                cosmic::task::none()
+            }
+            Message::Speculative(value) => {
+                self.edit_launch(|launch| launch.speculative = value);
+                cosmic::task::none()
+            }
+            Message::Vision(index) => {
+                let value = match index {
+                    1 => "cpu",
+                    2 => "gpu",
+                    _ => "off",
+                };
+                let value = value.to_string();
+                self.edit_launch(|launch| launch.vision = value);
+                cosmic::task::none()
+            }
+            Message::Port(text) => {
+                self.port_text = text;
+                if let Ok(value) = self.port_text.trim().parse::<u16>() {
+                    self.edit_launch(|launch| launch.port = value);
+                }
+                cosmic::task::none()
+            }
+            Message::Preset(index) => {
+                self.preset_index = index;
+                cosmic::task::none()
+            }
+            Message::LoadPreset => {
+                self.load_preset();
+                cosmic::task::none()
+            }
+            Message::PresetName(text) => {
+                self.preset_name = text;
+                cosmic::task::none()
+            }
+            Message::SavePreset => {
+                self.save_preset();
+                cosmic::task::none()
+            }
+            Message::ApplyRestart => self.apply_restart(),
+            Message::ModelLists(lists) => self.apply_model_lists(lists),
+            Message::RemoteDone { started, result } => {
+                match result {
+                    Ok(()) if started => {
+                        self.server_status = "starting".into();
+                        self.remote_line = "starting".into();
+                    }
+                    Ok(()) => {
+                        self.server_status = "stopped".into();
+                        self.remote_line = "stopped".into();
+                    }
+                    Err(err) => {
+                        let err = remote_failure(&err);
+                        self.remote_line = err.clone();
+                        self.set_banner(err);
+                    }
+                }
                 cosmic::task::none()
             }
             Message::Agent { gen, event } => {
@@ -568,67 +867,49 @@ impl Application for App {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
-        let (width, height) = self.logical_size();
-        let space = cosmic::theme::spacing();
-        let tight = height <= 700.0;
-        let gap = if tight {
-            space.space_xxs
-        } else {
-            space.space_s
-        };
-        let pad_x = if width <= SIDEBAR_BREAK {
-            space.space_xs
-        } else {
-            space.space_m
-        };
-        let mut column = widget::Column::new()
-            .spacing(gap)
-            .padding([space.space_xxs, pad_x])
-            .width(Length::Fill)
-            .height(Length::Fill);
-        if !self.banner.is_empty() {
-            column = column.push(notice_banner(
-                &self.banner,
-                self.banner_expanded,
-                Message::ToggleBanner,
-                Message::DismissBanner,
-            ));
-        }
-        if !self.models_error.is_empty() {
-            column = column.push(notice_banner(
-                &self.models_error,
-                self.models_error_expanded,
-                Message::ToggleModels,
-                Message::DismissModels,
-            ));
-        }
-        if self.demo && !tight {
-            column = column.push(
-                widget::text::caption("Sample session. Nothing is sent to a harness or a server.")
-                    .width(Length::Fill)
-                    .wrapping(Wrapping::None)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
-            );
-        }
-        column = column
-            .push(self.toolbar())
-            .push(self.transcript())
-            .push(self.reasoning_panel())
-            .push(self.tool_log())
-            .push(self.composer());
-        if !tight {
-            column = column.push(
-                widget::text::caption(format!(
-                    "{}  ·  History {}",
-                    self.harness_status,
-                    history_label()
-                ))
+        let (width, _) = self.logical_size();
+        let space = cosmic::theme::spacing().space_xs;
+        if wide_columns(width) {
+            let mut row = widget::Row::new()
+                .spacing(space)
+                .padding(space)
                 .width(Length::Fill)
-                .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+                .height(Length::Fill);
+            if self.left_open {
+                row = row.push(
+                    widget::container(self.thread_pane())
+                        .width(Length::Fixed(220.0))
+                        .height(Length::Fill),
+                );
+            }
+            row = row.push(
+                widget::container(self.center_pane())
+                    .width(Length::Fill)
+                    .height(Length::Fill),
             );
+            if self.right_open {
+                row = row.push(
+                    widget::container(self.picker_pane())
+                        .width(Length::Fixed(300.0))
+                        .height(Length::Fill),
+                );
+            }
+            row.into()
+        } else {
+            let body: Element<_> = match self.pane {
+                Pane::Threads => self.thread_pane(),
+                Pane::Center => self.center_pane(),
+                Pane::Picker => self.picker_pane(),
+            };
+            widget::Column::new()
+                .spacing(space)
+                .padding(space)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .push(self.pane_switcher())
+                .push(body)
+                .into()
         }
-        column.into()
     }
 }
 
@@ -669,9 +950,49 @@ The notes file is the source for this update. Read it first, then summarize the 
             logged: true,
         });
         self.external_up = true;
-        self.tokens_per_sec = Some(0.0);
-        self.vram = Some((4096, 8192));
+        self.tokens_per_sec = Some(48.2);
+        self.vram = Some((7900, 8192));
         self.banner = "could not connect to http://127.0.0.1:8080/v1/models".into();
+        if self.models_by_endpoint.len() >= 1 {
+            self.models_by_endpoint[0] = vec!["inkling".into()];
+        }
+        if self.models_by_endpoint.len() >= 2 {
+            self.models_by_endpoint[1] = vec!["llama3.2".into()];
+        }
+        if self.models_by_endpoint.len() >= 3 {
+            self.models_by_endpoint[2] = vec!["qwen".into()];
+        }
+        let older = Thread {
+            id: 1,
+            title: "List the open items.".into(),
+            harness: "Hermes".into(),
+            model: "llama3.2".into(),
+            updated: 1,
+            exchanges: vec![Exchange {
+                harness: "Hermes".into(),
+                user: "List the open items.".into(),
+                assistant: "Item two is open.".into(),
+                error: String::new(),
+                stderr: String::new(),
+                stderr_open: false,
+            }],
+            reasoning: String::new(),
+            tools: Vec::new(),
+        };
+        let current = Thread {
+            id: 2,
+            title: thread_title(&self.exchanges),
+            harness: "Grok Build".into(),
+            model: "inkling".into(),
+            updated: 2,
+            exchanges: self.exchanges.clone(),
+            reasoning: self.reasoning.clone(),
+            tools: self.tools.clone(),
+        };
+        self.threads = vec![older, current];
+        self.thread_id = 2;
+        self.next_thread = 3;
+        self.clock = 2;
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -705,8 +1026,14 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn selected_model(&self) -> String {
-        self.model_labels
+        let endpoint = *self
+            .choice_endpoint
             .get(self.model_index)
+            .unwrap_or(&self.endpoint_index);
+        let model = *self.choice_model.get(self.model_index).unwrap_or(&0);
+        self.models_by_endpoint
+            .get(endpoint)
+            .and_then(|models| models.get(model))
             .cloned()
             .unwrap_or_else(|| "local".into())
     }
@@ -721,43 +1048,38 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn refresh_models(&mut self) -> Task<Message> {
-        let Some(endpoint) = self.selected_endpoint() else {
+        let endpoints = self.config.endpoints.clone();
+        if endpoints.is_empty() {
             return cosmic::task::none();
-        };
+        }
         self.models_inflight = true;
         cosmic::task::future(async move {
-            match crate::openai::list_models(&endpoint).await {
-                Ok(models) => Message::Models(models),
-                Err(err) => Message::ModelsFailed(err),
+            let mut lists = Vec::new();
+            for (index, endpoint) in endpoints.into_iter().enumerate() {
+                let result = crate::openai::list_models(&endpoint).await;
+                lists.push((index, result));
             }
+            Message::ModelLists(lists)
         })
     }
 
-    fn set_models(&mut self, models: Vec<String>) {
-        let label = self
-            .endpoint_labels
-            .get(self.endpoint_index)
-            .cloned()
-            .unwrap_or_else(|| "Model".into());
-        if models.is_empty() {
-            let fallback = self
-                .selected_endpoint()
-                .and_then(|endpoint| endpoint.default_model)
-                .unwrap_or_else(|| "local".into());
-            self.model_labels = vec![fallback];
-            self.model_index = 0;
-            self.model_status = format!("{label}: no models reported");
+    fn set_models_for(&mut self, index: usize, models: Vec<String>) {
+        if index >= self.models_by_endpoint.len() {
             return;
         }
-        let previous = self.selected_model();
-        self.model_index = models
-            .iter()
-            .position(|model| model == &previous)
-            .unwrap_or(0);
-        self.model_labels = models;
-        if let Some(model) = self.model_labels.get(self.model_index) {
-            self.model_status = format!("{label} · {model}");
-        }
+        let models = if models.is_empty() {
+            let fallback = self
+                .config
+                .endpoints
+                .get(index)
+                .and_then(|endpoint| endpoint.default_model.clone())
+                .unwrap_or_else(|| "local".into());
+            vec![fallback]
+        } else {
+            models
+        };
+        self.models_by_endpoint[index] = models;
+        self.rebuild_choices();
     }
 
     fn send(&mut self) -> Task<Message> {
@@ -870,11 +1192,13 @@ The notes file is the source for this update. Read it first, then summarize the 
             .selected_endpoint()
             .unwrap_or_else(EndpointConfig::fallback);
         let model = self.selected_model();
+        let request = self.current_request();
         if tx
             .send(PromptCmd::User {
                 text,
                 model,
                 endpoint,
+                request,
             })
             .is_err()
         {
@@ -1029,7 +1353,9 @@ The notes file is the source for this update. Read it first, then summarize the 
                 false
             }
             AgentEvent::ReasoningDelta(text) => {
-                push_capped(&mut self.reasoning, &text);
+                if self.show_reasoning {
+                    push_capped(&mut self.reasoning, &text);
+                }
                 false
             }
             AgentEvent::MessageDelta(text) => {
@@ -1145,6 +1471,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
         self.run_failed = false;
         self.commit_turn_history();
+        self.remember_thread(true);
         if server::should_auto_stop(self.config.auto_stop_server, self.server_owned, stop_reason) {
             self.stop_server_queued = true;
         }
@@ -1186,6 +1513,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             "text": message,
             "stderr": self.stderr_tail,
         }));
+        self.remember_thread(true);
     }
 
     fn commit_turn_history(&mut self) {
@@ -1253,23 +1581,26 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn start_server(&mut self) -> Task<Message> {
+        if self.demo {
+            self.set_banner("Demo does not launch a server.");
+            return cosmic::task::none();
+        }
         self.note_child_exit();
+        self.commit_launch_text();
+        if let Some(endpoint) = self.selected_endpoint() {
+            if endpoint.is_remote() {
+                return self.remote_cycle(&endpoint, false);
+            }
+        }
         if self.server_owned || self.external_up {
             return cosmic::task::none();
         }
-        match server::spawn_server(
-            &self.config.server.command,
-            &config::resolve_work_dir(&self.config),
-        ) {
-            Ok(child) => {
-                self.server = Some(child);
-                self.server_owned = true;
-                self.server_status = "starting".into();
-                self.clear_banner();
-            }
-            Err(err) => self.set_banner(err),
-        }
-        cosmic::task::none()
+        let settings = self
+            .server_endpoint()
+            .map(|endpoint| endpoint.launch.clone())
+            .unwrap_or_default();
+        let argv = launch::build_command(&self.config.server.command, &settings);
+        self.spawn_built(argv)
     }
 
     fn spawn_stop(&mut self) -> Task<Message> {
@@ -1292,11 +1623,19 @@ The notes file is the source for this update. Read it first, then summarize the 
         let Some(endpoint) = self.server_endpoint().cloned() else {
             return cosmic::task::none();
         };
+        let remote_url = self
+            .selected_endpoint()
+            .filter(|item| item.is_remote())
+            .map(|item| item.base_url);
         self.poll_inflight = true;
         let query_vram = self.server_owned || self.external_up;
         cosmic::task::future(async move {
             let probe = server::probe(&endpoint.base_url, query_vram).await;
-            Message::Sample(probe)
+            let remote = match remote_url {
+                Some(url) => Some(server::check_remote(&url).await),
+                None => None,
+            };
+            Message::Sample { probe, remote }
         })
     }
 
@@ -1360,55 +1699,528 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
     }
 
-    fn toolbar(&self) -> Element<'_, Message> {
-        let (width, _) = self.logical_size();
-        let sidebar_open = self.core.nav_bar_active();
-        let space = cosmic::theme::spacing().space_xs;
-        let mut column = widget::Column::new().spacing(space).width(Length::Fill);
-        if show_harness_row(width, sidebar_open) {
-            column = column.push(self.harness_row());
-        }
-        if stack_layout(width) {
-            column = column
-                .push(self.model_row(Length::Fill))
-                .push(self.server_row(true));
-        } else if split_server_row(width, sidebar_open) {
-            let picker_width = if width < 900.0 { 140.0 } else { 168.0 };
-            column = column
-                .push(self.model_row(Length::Fixed(picker_width)))
-                .push(self.server_row(false));
+    fn center_pane(&self) -> Element<'_, Message> {
+        let (_, height) = self.logical_size();
+        let space = cosmic::theme::spacing();
+        let tight = height <= 700.0;
+        let gap = if tight {
+            space.space_xxs
         } else {
-            column = column.push(
-                widget::Row::new()
-                    .spacing(space)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill)
-                    .push(self.model_row(Length::Fixed(168.0)))
-                    .push(widget::space::horizontal())
-                    .push(self.server_row(false)),
-            );
+            space.space_s
+        };
+        let mut column = widget::Column::new()
+            .spacing(gap)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if let Some(reopen) = self.reopen_row() {
+            column = column.push(reopen);
         }
-        column = column.push(
-            widget::text::caption(&self.model_status)
-                .width(Length::Fill)
-                .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
-        );
-        if !self.session_model_line.is_empty() {
+        if !self.banner.is_empty() {
+            column = column.push(notice_banner(
+                &self.banner,
+                self.banner_expanded,
+                Message::ToggleBanner,
+                Message::DismissBanner,
+            ));
+        }
+        if !self.models_error.is_empty() {
+            column = column.push(notice_banner(
+                &self.models_error,
+                self.models_error_expanded,
+                Message::ToggleModels,
+                Message::DismissModels,
+            ));
+        }
+        if self.demo && !tight {
             column = column.push(
-                widget::text::caption(&self.session_model_line)
+                widget::text::caption("Sample session. Nothing is sent to a harness or a server.")
                     .width(Length::Fill)
                     .wrapping(Wrapping::None)
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
             );
         }
-        column
+        column = column
+            .push(self.transcript())
+            .push(self.reasoning_panel())
+            .push(self.tool_log())
+            .push(self.composer());
+        if !tight {
+            column = column.push(
+                widget::text::caption(format!(
+                    "{}  ·  History {}",
+                    self.harness_status,
+                    history_label()
+                ))
+                .width(Length::Fill)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            );
+        }
+        column.into()
+    }
+
+    fn reopen_row(&self) -> Option<Element<'_, Message>> {
+        let (width, _) = self.logical_size();
+        if !wide_columns(width) || (self.left_open && self.right_open) {
+            return None;
+        }
+        let space = cosmic::theme::spacing().space_xs;
+        let mut row = widget::Row::new().spacing(space).width(Length::Fill);
+        if !self.left_open {
+            row = row.push(widget::button::standard("Threads").on_press(Message::ToggleLeft));
+        }
+        if !self.right_open {
+            row = row.push(widget::button::standard("Harness").on_press(Message::ToggleRight));
+        }
+        Some(row.into())
+    }
+
+    fn pane_switcher(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing().space_xxs;
+        let mut row = widget::Row::new().spacing(space).width(Length::Fill);
+        for (index, label) in [(0u8, "Threads"), (1, "Conversation"), (2, "Harness")] {
+            let selected = match (index, self.pane) {
+                (0, Pane::Threads) | (1, Pane::Center) | (2, Pane::Picker) => true,
+                _ => false,
+            };
+            let button = if selected {
+                widget::button::suggested(label)
+            } else {
+                widget::button::standard(label)
+            };
+            row = row.push(button.on_press(Message::ShowPane(index)));
+        }
+        row.into()
+    }
+
+    fn thread_pane(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let (width, _) = self.logical_size();
+        let mut header = widget::Row::new()
+            .spacing(space.space_xxs)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(widget::text::title4("Threads"));
+        if wide_columns(width) {
+            header = header
+                .push(widget::space::horizontal())
+                .push(widget::button::text("Hide").on_press(Message::ToggleLeft));
+        }
+        let mut list = widget::Column::new()
+            .spacing(space.space_xxs)
+            .width(Length::Fill)
+            .push(
+                widget::button::suggested("New thread")
+                    .on_press(Message::NewThread)
+                    .width(Length::Fill),
+            );
+        for index in newest_first(
+            &self
+                .threads
+                .iter()
+                .map(|thread| thread.updated)
+                .collect::<Vec<_>>(),
+        ) {
+            let thread = &self.threads[index];
+            let title = widget::text::body(thread.title.clone())
+                .width(Length::Fill)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+            let harness = if thread.harness.is_empty() {
+                "No harness"
+            } else {
+                thread.harness.as_str()
+            };
+            let model = if thread.model.is_empty() {
+                "no model"
+            } else {
+                thread.model.as_str()
+            };
+            let caption = widget::text::caption(format!("{harness} · {model}"))
+                .width(Length::Fill)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+            let body = widget::Column::new()
+                .spacing(2)
+                .width(Length::Fill)
+                .push(title)
+                .push(caption);
+            let button = widget::button::custom(body)
+                .on_press(Message::OpenThread(thread.id))
+                .width(Length::Fill);
+            let row: Element<_> = if thread.id == self.thread_id {
+                widget::container(button)
+                    .class(cosmic::theme::style::Container::Card)
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                button.into()
+            };
+            list = list.push(row);
+        }
+        widget::Column::new()
+            .spacing(space.space_xs)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(header)
+            .push(
+                widget::scrollable(list)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+            )
+            .into()
+    }
+
+    fn picker_pane(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let (width, _) = self.logical_size();
+        let remote = self
+            .selected_endpoint()
+            .is_some_and(|endpoint| endpoint.is_remote());
+        let mut header = widget::Row::new()
+            .spacing(space.space_xxs)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(widget::text::title4("Harness"));
+        if wide_columns(width) {
+            header = header
+                .push(widget::space::horizontal())
+                .push(widget::button::text("Hide").on_press(Message::ToggleRight));
+        }
+        let active = self.harness_index();
+        let mut column = widget::Column::new()
+            .spacing(space.space_xs)
+            .width(Length::Fill)
+            .push(header);
+        if self.config.harnesses.is_empty() {
+            column = column.push(widget::text::caption("Add a harness to the config file."));
+        }
+        for (index, harness) in self.config.harnesses.iter().enumerate() {
+            let button = if index == active {
+                widget::button::suggested(harness.label.clone())
+            } else {
+                widget::button::standard(harness.label.clone())
+            };
+            column = column.push(button.on_press(Message::Harness(index)).width(Length::Fill));
+        }
+        column = column
+            .push(widget::text::caption("Model"))
+            .push(dropdown_owned(
+                self.model_labels.clone(),
+                self.model_index,
+                Message::Model,
+            ))
+            .push(one_line_fill(self.model_status.clone()));
+        if !self.session_model_line.is_empty() {
+            column = column.push(one_line_fill(self.session_model_line.clone()));
+        }
+        if remote || !self.remote_line.is_empty() {
+            let line = if self.remote_line.is_empty() {
+                "Remote endpoint".to_string()
+            } else {
+                format!("Remote: {}", self.remote_line)
+            };
+            column = column.push(one_line_fill(line));
+        }
+        column = column.push(self.server_buttons(remote));
+        let (meter, warn) = self.meter_line();
+        column = column.push(
+            widget::text::caption(meter)
+                .width(Length::Fill)
+                .wrapping(Wrapping::Word),
+        );
+        if let Some(warn) = warn {
+            column = column.push(widget::text::caption(warn).width(Length::Fill));
+        }
+        column = column
             .push(
                 widget::checkbox(self.config.auto_stop_server)
                     .label("Stop the local server when a run finishes")
                     .on_toggle(Message::AutoStop),
             )
+            .push(
+                widget::button::standard(if self.settings_open {
+                    "Hide model settings"
+                } else {
+                    "Model settings"
+                })
+                .on_press(Message::ToggleSettings)
+                .width(Length::Fill),
+            );
+        if self.settings_open {
+            column = column.push(self.settings_form());
+        }
+        widget::scrollable(column)
+            .height(Length::Fill)
+            .width(Length::Fill)
             .into()
+    }
+
+    fn server_buttons(&self, remote: bool) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing().space_xxs;
+        let start_label = if remote { "Start remote" } else { "Start" };
+        let stop_label = if remote { "Stop remote" } else { "Stop" };
+        let start = widget::button::suggested(start_label);
+        let start: Element<_> = if self.start_enabled(remote) {
+            start.on_press(Message::StartServer).into()
+        } else {
+            start.into()
+        };
+        let stop = widget::button::destructive(stop_label);
+        let stop: Element<_> = if remote || self.server_owned {
+            stop.on_press(Message::StopServer).into()
+        } else {
+            stop.into()
+        };
+        let word = if remote {
+            if self.remote_line.is_empty() {
+                "remote"
+            } else if self.remote_line == REMOTE_UNREACHABLE {
+                "down"
+            } else {
+                "up"
+            }
+        } else if self.server_owned {
+            self.server_status.as_str()
+        } else if self.external_up {
+            "running"
+        } else {
+            "stopped"
+        };
+        widget::Row::new()
+            .spacing(space)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(one_line_fill(capitalize(word)))
+            .push(start)
+            .push(stop)
+            .into()
+    }
+
+    fn start_enabled(&self, remote: bool) -> bool {
+        if self.demo {
+            return true;
+        }
+        if remote {
+            return self.selected_endpoint().is_some_and(|endpoint| {
+                !endpoint.ssh_host.is_empty() && !endpoint.remote_command.is_empty()
+            });
+        }
+        self.can_start()
+    }
+
+    fn meter_line(&self) -> (String, Option<String>) {
+        let rate = match self.tokens_per_sec {
+            Some(value) => format!("{value:.1} tok/s"),
+            None => "— tok/s".into(),
+        };
+        match self.vram {
+            Some((used, total)) => {
+                let pct = if total == 0 {
+                    0
+                } else {
+                    (used.saturating_mul(100) / total).min(100)
+                };
+                let warn = if launch::vram_hot(used, total) {
+                    Some("VRAM over 95%".into())
+                } else {
+                    None
+                };
+                (format!("VRAM {used} / {total} MiB ({pct}%) · {rate}"), warn)
+            }
+            None => (format!("VRAM n/a · {rate}"), None),
+        }
+    }
+
+    fn settings_form(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing().space_xxs;
+        let launch = self
+            .selected_endpoint()
+            .map(|endpoint| endpoint.launch)
+            .unwrap_or_default();
+        let endpoint_label = self
+            .endpoint_labels
+            .get(self.endpoint_index)
+            .cloned()
+            .unwrap_or_else(|| "Endpoint".into());
+        let mut ctx_labels: Vec<String> = launch::CTX_PRESETS
+            .iter()
+            .map(|(_, label)| (*label).to_string())
+            .collect();
+        ctx_labels.push("Custom".into());
+        let caches = vec!["f16".to_string(), "q8_0".into(), "q4_0".into()];
+        let visions = vec!["Off".to_string(), "CPU".into(), "GPU".into()];
+        let reasoning = vec![
+            "Off".to_string(),
+            "Low".into(),
+            "Medium".into(),
+            "High".into(),
+        ];
+        let presets = self
+            .selected_endpoint()
+            .map(|endpoint| {
+                if endpoint.presets.is_empty() {
+                    vec!["No presets".into()]
+                } else {
+                    endpoint
+                        .presets
+                        .iter()
+                        .map(|preset| preset.name.clone())
+                        .collect()
+                }
+            })
+            .unwrap_or_else(|| vec!["No presets".into()]);
+        let preview = self.command_preview_text();
+        let mut column = widget::Column::new()
+            .spacing(space)
+            .width(Length::Fill)
+            .push(widget::text::caption("Next message"))
+            .push(labeled(
+                "Reasoning",
+                dropdown_owned(reasoning, self.reasoning_choice, Message::Reasoning),
+            ))
+            .push(
+                widget::checkbox(self.show_reasoning)
+                    .label("Show reasoning")
+                    .on_toggle(Message::ShowReasoning),
+            )
+            .push(labeled(
+                "Temperature",
+                text_field(
+                    "blank to omit",
+                    &self.temperature_text,
+                    Message::Temperature,
+                ),
+            ))
+            .push(labeled(
+                "Top p",
+                text_field("blank to omit", &self.top_p_text, Message::TopP),
+            ))
+            .push(labeled(
+                "Top k",
+                text_field("blank to omit", &self.top_k_text, Message::TopK),
+            ))
+            .push(labeled(
+                "Min p",
+                text_field("blank to omit", &self.min_p_text, Message::MinP),
+            ))
+            .push(labeled(
+                "Max output tokens",
+                text_field("blank to omit", &self.max_tokens_text, Message::MaxTokens),
+            ))
+            .push(labeled(
+                "System prompt override",
+                text_field("optional", &self.system_text, Message::SystemPrompt),
+            ))
+            .push(widget::text::caption(format!(
+                "Server launch · {endpoint_label}"
+            )))
+            .push(labeled(
+                "Context",
+                dropdown_owned(ctx_labels, self.ctx_choice.min(5), Message::Ctx),
+            ));
+        if self.ctx_choice >= launch::CTX_PRESETS.len() {
+            column = column.push(labeled(
+                "Custom context",
+                text_field("tokens", &self.ctx_custom, Message::CtxCustom),
+            ));
+        }
+        column = column
+            .push(labeled(
+                "KV cache K",
+                dropdown_owned(caches.clone(), self.cache_k_choice.min(2), Message::CacheK),
+            ))
+            .push(labeled(
+                "KV cache V",
+                dropdown_owned(caches, self.cache_v_choice.min(2), Message::CacheV),
+            ))
+            .push(
+                widget::checkbox(launch.flash_attn)
+                    .label("Flash attention")
+                    .on_toggle(Message::Flash),
+            )
+            .push(labeled(
+                "GPU layers",
+                text_field("99", &self.gpu_text, Message::GpuLayers),
+            ))
+            .push(labeled(
+                "CPU expert offload",
+                text_field("name or name=CPU, commas", &self.ot_text, Message::Ot),
+            ))
+            .push(labeled(
+                "Threads",
+                text_field("8", &self.threads_text, Message::LaunchThreads),
+            ))
+            .push(labeled(
+                "Parallel slots",
+                text_field("1", &self.parallel_text, Message::Parallel),
+            ))
+            .push(
+                widget::checkbox(launch.speculative)
+                    .label("Speculative decoding")
+                    .on_toggle(Message::Speculative),
+            )
+            .push(labeled(
+                "Vision projector",
+                dropdown_owned(visions, vision_index(&launch.vision), Message::Vision),
+            ))
+            .push(labeled(
+                "Port",
+                text_field("8080", &self.port_text, Message::Port),
+            ))
+            .push(widget::text::caption("Command preview"))
+            .push(
+                widget::container(widget::text::monotext(preview).width(Length::Fill))
+                    .class(cosmic::theme::style::Container::Card)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .push(labeled(
+                "Preset",
+                dropdown_owned(presets, self.preset_index, Message::Preset),
+            ))
+            .push(
+                widget::button::standard("Load preset")
+                    .on_press(Message::LoadPreset)
+                    .width(Length::Fill),
+            )
+            .push(labeled(
+                "Preset name",
+                text_field("Fast 32K", &self.preset_name, Message::PresetName),
+            ))
+            .push(
+                widget::button::standard("Save preset")
+                    .on_press(Message::SavePreset)
+                    .width(Length::Fill),
+            )
+            .push(
+                widget::button::suggested("Apply and restart")
+                    .on_press(Message::ApplyRestart)
+                    .width(Length::Fill),
+            );
+        column.into()
+    }
+
+    fn command_preview_text(&self) -> String {
+        let Some(endpoint) = self.selected_endpoint() else {
+            return "No endpoint".into();
+        };
+        if endpoint.is_remote() {
+            if endpoint.remote_command.is_empty() {
+                return "Set remote_command for this endpoint.".into();
+            }
+            let argv = launch::build_command(&endpoint.remote_command, &endpoint.launch);
+            return format!(
+                "ssh {} -- {}",
+                endpoint.ssh_host,
+                launch::command_preview(&argv)
+            );
+        }
+        if endpoint.id != self.config.server.endpoint {
+            return "Launch settings apply to the configured local server.".into();
+        }
+        let argv = launch::build_command(&self.config.server.command, &endpoint.launch);
+        launch::command_preview(&argv)
     }
 
     fn harness_index(&self) -> usize {
@@ -1422,100 +2234,560 @@ The notes file is the source for this update. Read it first, then summarize the 
             .unwrap_or(0)
     }
 
-    fn harness_row(&self) -> Element<'_, Message> {
-        let labels: Vec<String> = self
+    fn can_start(&self) -> bool {
+        !self.server_owned && !self.external_up && !self.config.server.command.is_empty()
+    }
+
+    fn load_threads(&mut self) {
+        let path = history::data_dir().join("threads.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(threads) = serde_json::from_str::<Vec<Thread>>(&text) {
+                if !threads.is_empty() {
+                    let next = threads.iter().map(|thread| thread.id).max().unwrap_or(0) + 1;
+                    let clock = threads
+                        .iter()
+                        .map(|thread| thread.updated)
+                        .max()
+                        .unwrap_or(1);
+                    let newest = threads
+                        .iter()
+                        .max_by_key(|thread| (thread.updated, thread.id))
+                        .map(|thread| thread.id)
+                        .unwrap_or(threads[0].id);
+                    self.threads = threads;
+                    self.next_thread = next;
+                    self.clock = clock;
+                    self.open_thread_into_view(newest);
+                    return;
+                }
+            }
+        }
+        let harness = self
+            .active_harness()
+            .map(|item| item.label.clone())
+            .unwrap_or_default();
+        self.threads = vec![Thread {
+            id: 1,
+            title: "New thread".into(),
+            harness,
+            model: "local".into(),
+            updated: 1,
+            exchanges: Vec::new(),
+            reasoning: String::new(),
+            tools: Vec::new(),
+        }];
+        self.thread_id = 1;
+        self.next_thread = 2;
+        self.clock = 1;
+    }
+
+    fn open_thread_into_view(&mut self, id: u64) {
+        let Some(thread) = self.threads.iter().find(|thread| thread.id == id).cloned() else {
+            return;
+        };
+        self.thread_id = id;
+        self.exchanges = thread.exchanges;
+        self.reasoning = thread.reasoning;
+        self.tools = thread.tools;
+        self.reasoning_open = !self.reasoning.is_empty();
+        self.live_reply.clear();
+        self.apply_thread_choice(&thread.harness, &thread.model);
+    }
+
+    /// The picker follows the thread, so leaving it does not copy another
+    /// thread's harness and model onto this row.
+    fn apply_thread_choice(&mut self, harness: &str, model: &str) {
+        let previous = self.active_id();
+        if let Some(index) = self
             .config
             .harnesses
             .iter()
-            .map(|harness| harness.label.clone())
-            .collect();
-        widget::Row::new()
-            .spacing(cosmic::theme::spacing().space_xs)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .push(widget::text::body("Harness"))
-            .push(dropdown_owned(
-                labels,
-                self.harness_index(),
-                Message::Harness,
-            ))
-            .into()
-    }
-
-    fn model_row(&self, width: Length) -> Element<'_, Message> {
-        let endpoints = picker(
-            &self.endpoint_labels,
-            self.endpoint_index,
-            Message::Endpoint,
-            width,
-        );
-        let models = picker(&self.model_labels, self.model_index, Message::Model, width);
-        widget::Row::new()
-            .spacing(cosmic::theme::spacing().space_xs)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .push(widget::text::body("Model"))
-            .push(endpoints)
-            .push(models)
-            .into()
-    }
-
-    fn server_row(&self, stacked: bool) -> Element<'_, Message> {
-        let space = cosmic::theme::spacing().space_xs;
-        let start = widget::button::suggested("Start");
-        let start: Element<_> = if self.can_start() {
-            start.on_press(Message::StartServer).into()
-        } else {
-            start.into()
-        };
-        let stop = widget::button::destructive("Stop");
-        let stop: Element<_> = if self.server_owned {
-            stop.on_press(Message::StopServer).into()
-        } else {
-            stop.into()
-        };
-        let rate = match self.tokens_per_sec {
-            Some(value) => format!("{value:.1} tok/s"),
-            None => "— tok/s".into(),
-        };
-        let word = if self.server_owned {
-            self.server_status.as_str()
-        } else if self.external_up {
-            "running"
-        } else {
-            "stopped"
-        };
-        let mut row = widget::Row::new()
-            .spacing(space)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
-        if stacked {
-            let vram = match self.vram {
-                Some((used, total)) => format!("VRAM {used}/{total}"),
-                None => "VRAM n/a".into(),
-            };
-            row = row
-                .push(ellipsis_line(status_chip(word, &rate, &vram)))
-                .push(start)
-                .push(stop);
-        } else {
-            let vram = match self.vram {
-                Some((used, total)) => format!("VRAM {used} / {total} MiB"),
-                None => "VRAM n/a".into(),
-            };
-            row = row
-                .push(one_line(server_label(true, word)))
-                .push(one_line(rate))
-                .push(one_line(vram))
-                .push(widget::space::horizontal())
-                .push(start)
-                .push(stop);
+            .position(|item| item.label == harness)
+        {
+            self.nav_model.activate_position(index as u16);
         }
-        row.into()
+        if previous != self.active_id() {
+            self.stop_harness();
+            if !self.demo {
+                self.harness_status = "Idle".into();
+            }
+        }
+        if let Some(index) = self
+            .model_labels
+            .iter()
+            .position(|label| label == model || label.ends_with(&format!(" / {model}")))
+        {
+            self.model_index = index;
+            if let Some(&endpoint) = self.choice_endpoint.get(index) {
+                let changed = endpoint != self.endpoint_index;
+                self.endpoint_index = endpoint;
+                if changed {
+                    self.sync_launch_text();
+                    self.remote_line.clear();
+                }
+            }
+            self.note_model_status();
+        }
     }
 
-    fn can_start(&self) -> bool {
-        !self.server_owned && !self.external_up && !self.config.server.command.is_empty()
+    fn new_thread(&mut self) {
+        if self.turn_active {
+            self.set_banner("Stop the current turn before starting another thread.");
+            return;
+        }
+        self.store_active(false);
+        self.clock += 1;
+        let id = self.next_thread;
+        self.next_thread += 1;
+        let harness = self
+            .active_harness()
+            .map(|item| item.label.clone())
+            .unwrap_or_default();
+        let model = self.selected_model();
+        self.threads.push(Thread {
+            id,
+            title: "New thread".into(),
+            harness,
+            model,
+            updated: self.clock,
+            exchanges: Vec::new(),
+            reasoning: String::new(),
+            tools: Vec::new(),
+        });
+        self.exchanges.clear();
+        self.reasoning.clear();
+        self.tools.clear();
+        self.live_reply.clear();
+        self.thread_id = id;
+        self.save_threads();
+    }
+
+    fn open_thread(&mut self, id: u64) {
+        if id == self.thread_id {
+            return;
+        }
+        if self.turn_active {
+            self.set_banner("Stop the current turn before switching threads.");
+            return;
+        }
+        self.store_active(false);
+        self.open_thread_into_view(id);
+        self.save_threads();
+    }
+
+    fn store_active(&mut self, bump: bool) {
+        if bump {
+            self.clock += 1;
+        }
+        let updated = self.clock;
+        let harness = self
+            .active_harness()
+            .map(|item| item.label.clone())
+            .unwrap_or_default();
+        let model = self.selected_model();
+        let title = thread_title(&self.exchanges);
+        let exchanges = self.exchanges.clone();
+        let reasoning = self.reasoning.clone();
+        let tools = self.tools.clone();
+        if let Some(thread) = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == self.thread_id)
+        {
+            if !harness.is_empty() {
+                thread.harness = harness;
+            }
+            if !model.is_empty() {
+                thread.model = model;
+            }
+            thread.title = title;
+            thread.exchanges = exchanges;
+            thread.reasoning = reasoning;
+            thread.tools = tools;
+            if bump {
+                thread.updated = updated;
+            }
+        }
+    }
+
+    fn touch_thread_meta(&mut self) {
+        self.store_active(false);
+        self.save_threads();
+    }
+
+    fn remember_thread(&mut self, bump: bool) {
+        self.store_active(bump);
+        self.save_threads();
+    }
+
+    fn save_threads(&mut self) {
+        if self.demo {
+            return;
+        }
+        let path = history::data_dir().join("threads.json");
+        if let Some(parent) = path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                self.set_banner(format!("Could not store threads: {err}"));
+                return;
+            }
+        }
+        match serde_json::to_string_pretty(&self.threads) {
+            Ok(text) => {
+                if let Err(err) = std::fs::write(path, text) {
+                    self.set_banner(format!("Could not store threads: {err}"));
+                }
+            }
+            Err(err) => self.set_banner(format!("Could not store threads: {err}")),
+        }
+    }
+
+    fn rebuild_choices(&mut self) {
+        let previous = if self.choice_model.is_empty() {
+            self.model_labels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "local".into())
+        } else {
+            self.selected_model()
+        };
+        let previous_endpoint = self.endpoint_index;
+        self.model_labels.clear();
+        self.choice_endpoint.clear();
+        self.choice_model.clear();
+        let mut matched = false;
+        for (endpoint_index, models) in self.models_by_endpoint.iter().enumerate() {
+            let label = self
+                .endpoint_labels
+                .get(endpoint_index)
+                .map(|item| item.as_str())
+                .unwrap_or("Endpoint");
+            for (model_index, model) in models.iter().enumerate() {
+                if !matched && previous_endpoint == endpoint_index && model == &previous {
+                    self.model_index = self.model_labels.len();
+                    matched = true;
+                }
+                self.model_labels.push(format!("{label} / {model}"));
+                self.choice_endpoint.push(endpoint_index);
+                self.choice_model.push(model_index);
+            }
+        }
+        if self.model_labels.is_empty() {
+            self.model_labels.push("local".into());
+            self.choice_endpoint.push(0);
+            self.choice_model.push(0);
+        }
+        if !matched {
+            self.model_index = 0;
+        }
+        if self.model_index >= self.model_labels.len() {
+            self.model_index = 0;
+        }
+        if let Some(&endpoint) = self.choice_endpoint.get(self.model_index) {
+            self.endpoint_index = endpoint;
+        }
+        self.note_model_status();
+    }
+
+    fn note_model_status(&mut self) {
+        if let Some(label) = self.model_labels.get(self.model_index) {
+            self.model_status = label.clone();
+        }
+    }
+
+    fn apply_model_lists(
+        &mut self,
+        lists: Vec<(usize, Result<Vec<String>, String>)>,
+    ) -> Task<Message> {
+        self.models_inflight = false;
+        let selected = self.endpoint_index;
+        let mut selected_error = None;
+        for (index, result) in lists {
+            match result {
+                Ok(models) => self.set_models_for(index, models),
+                Err(err) => {
+                    let remote = self
+                        .config
+                        .endpoints
+                        .get(index)
+                        .is_some_and(|endpoint| endpoint.is_remote());
+                    let err = if remote {
+                        REMOTE_UNREACHABLE.to_string()
+                    } else {
+                        err
+                    };
+                    if remote {
+                        self.remote_line = err.clone();
+                    }
+                    if index == selected {
+                        selected_error = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = selected_error {
+            self.models_failed = true;
+            self.model_status = "Models unavailable".into();
+            if !self.models_dismissed {
+                self.models_error = err;
+                self.models_error_expanded = false;
+            }
+        } else {
+            self.models_failed = false;
+            self.models_error.clear();
+        }
+        cosmic::task::none()
+    }
+
+    fn current_request(&self) -> RequestParams {
+        RequestParams {
+            reasoning: match self.reasoning_choice {
+                1 => "low",
+                2 => "medium",
+                3 => "high",
+                _ => "off",
+            }
+            .into(),
+            show_reasoning: self.show_reasoning,
+            temperature: parse_opt_f32(&self.temperature_text),
+            top_p: parse_opt_f32(&self.top_p_text),
+            top_k: parse_opt_u32(&self.top_k_text),
+            min_p: parse_opt_f32(&self.min_p_text),
+            max_tokens: parse_opt_u32(&self.max_tokens_text),
+            system_prompt: self.system_text.clone(),
+        }
+    }
+
+    fn sync_launch_text(&mut self) {
+        let launch = self
+            .selected_endpoint()
+            .map(|endpoint| endpoint.launch)
+            .unwrap_or_default();
+        self.ctx_choice = launch::CTX_PRESETS
+            .iter()
+            .position(|(size, _)| *size == launch.ctx)
+            .unwrap_or(launch::CTX_PRESETS.len());
+        self.ctx_custom = launch.ctx.to_string();
+        self.cache_k_choice = cache_index(&launch.cache_k);
+        self.cache_v_choice = cache_index(&launch.cache_v);
+        self.gpu_text = launch.gpu_layers.to_string();
+        self.ot_text = launch.ot.join(", ");
+        self.threads_text = launch.threads.to_string();
+        self.parallel_text = launch.parallel.to_string();
+        self.port_text = launch.port.to_string();
+        self.preset_index = 0;
+    }
+
+    fn commit_launch_text(&mut self) {
+        let ctx = if self.ctx_choice < launch::CTX_PRESETS.len() {
+            launch::CTX_PRESETS[self.ctx_choice].0
+        } else {
+            self.ctx_custom.trim().parse().unwrap_or(32768)
+        };
+        let cache_k = cache_name(self.cache_k_choice).to_string();
+        let cache_v = cache_name(self.cache_v_choice).to_string();
+        let gpu_layers = self.gpu_text.trim().parse().unwrap_or(99);
+        let threads = self.threads_text.trim().parse().unwrap_or(8);
+        let parallel = self.parallel_text.trim().parse().unwrap_or(1);
+        let port = self.port_text.trim().parse().unwrap_or(8080);
+        let ot = launch::parse_ot_list(&self.ot_text);
+        self.edit_launch(|launch| {
+            launch.ctx = ctx;
+            launch.cache_k = cache_k;
+            launch.cache_v = cache_v;
+            launch.gpu_layers = gpu_layers;
+            launch.threads = threads;
+            launch.parallel = parallel;
+            launch.port = port;
+            launch.ot = ot;
+        });
+    }
+
+    fn edit_launch(&mut self, edit: impl FnOnce(&mut LaunchSettings)) {
+        let index = self.endpoint_index;
+        if let Some(endpoint) = self.config.endpoints.get_mut(index) {
+            edit(&mut endpoint.launch);
+        }
+        self.restart_armed = false;
+    }
+
+    fn load_preset(&mut self) {
+        let Some(preset) = self
+            .selected_endpoint()
+            .and_then(|endpoint| endpoint.presets.get(self.preset_index).cloned())
+        else {
+            self.set_banner("This endpoint has no presets.");
+            return;
+        };
+        let name = preset.name.clone();
+        self.edit_launch(|launch| *launch = preset.settings);
+        self.sync_launch_text();
+        self.preset_name = name;
+    }
+
+    fn save_preset(&mut self) {
+        if self.demo {
+            self.set_banner("Demo does not write the config file.");
+            return;
+        }
+        let name = self.preset_name.trim().to_string();
+        if name.is_empty() {
+            self.set_banner("Name the preset before saving.");
+            return;
+        }
+        self.commit_launch_text();
+        let settings = self
+            .selected_endpoint()
+            .map(|endpoint| endpoint.launch)
+            .unwrap_or_default();
+        let index = self.endpoint_index;
+        if let Some(endpoint) = self.config.endpoints.get_mut(index) {
+            if let Some(existing) = endpoint
+                .presets
+                .iter_mut()
+                .find(|preset| preset.name == name)
+            {
+                existing.settings = settings;
+            } else {
+                endpoint.presets.push(Preset {
+                    name: name.clone(),
+                    settings,
+                });
+                self.preset_index = endpoint.presets.len() - 1;
+            }
+        }
+        match config::save(&self.config_dir, &self.config) {
+            Ok(()) => self.set_banner(format!("Saved preset {name}.")),
+            Err(err) => self.set_banner(err),
+        }
+    }
+
+    fn apply_restart(&mut self) -> Task<Message> {
+        if self.demo {
+            self.set_banner("Demo does not launch a server.");
+            return cosmic::task::none();
+        }
+        self.commit_launch_text();
+        if self.turn_active && !self.restart_armed {
+            self.restart_armed = true;
+            self.set_banner(
+                "A run is active. Press Apply and restart again to stop the server and relaunch.",
+            );
+            return cosmic::task::none();
+        }
+        self.restart_armed = false;
+        let Some(endpoint) = self.selected_endpoint() else {
+            self.set_banner("Add an endpoint to the config file.");
+            return cosmic::task::none();
+        };
+        if endpoint.is_remote() {
+            return self.remote_cycle(&endpoint, true);
+        }
+        if endpoint.id != self.config.server.endpoint {
+            self.set_banner(
+                "Launch settings restart the local server named in the config. Select that endpoint, or set ssh_host for a remote one.",
+            );
+            return cosmic::task::none();
+        }
+        if self.external_up && !self.server_owned {
+            self.set_banner(
+                "The local server is already running outside Lumen. Stop it, then Apply and restart.",
+            );
+            return cosmic::task::none();
+        }
+        let argv = launch::build_command(&self.config.server.command, &endpoint.launch);
+        if argv.iter().any(|part| part.contains("/path/to/")) {
+            self.set_banner("Replace /path/to/model.gguf in the server command before starting.");
+            return cosmic::task::none();
+        }
+        if self.server_owned {
+            self.relaunch = Some(argv);
+            self.spawn_stop()
+        } else {
+            self.spawn_built(argv)
+        }
+    }
+
+    fn spawn_built(&mut self, argv: Vec<String>) -> Task<Message> {
+        match server::spawn_server(&argv, &config::resolve_work_dir(&self.config)) {
+            Ok(child) => {
+                self.server = Some(child);
+                self.server_owned = true;
+                self.server_status = "starting".into();
+                self.clear_banner();
+            }
+            Err(err) => self.set_banner(err),
+        }
+        cosmic::task::none()
+    }
+
+    fn stop_selected(&mut self) -> Task<Message> {
+        if let Some(endpoint) = self.selected_endpoint() {
+            if endpoint.is_remote() {
+                return self.remote_stop(&endpoint);
+            }
+        }
+        self.spawn_stop()
+    }
+
+    fn remote_cycle(&mut self, endpoint: &EndpointConfig, stop_first: bool) -> Task<Message> {
+        if endpoint.ssh_host.is_empty() || endpoint.remote_command.is_empty() {
+            self.set_banner(
+                "Set ssh_host and remote_command for this endpoint before starting it.",
+            );
+            return cosmic::task::none();
+        }
+        let host = endpoint.ssh_host.clone();
+        let remote = endpoint.remote_command.clone();
+        let built = launch::build_command(&remote, &endpoint.launch);
+        let stop = if stop_first {
+            launch::ssh_stop(&host, &remote).ok()
+        } else {
+            None
+        };
+        let start = match launch::ssh_start(&host, &built) {
+            Ok(argv) => argv,
+            Err(err) => {
+                self.set_banner(err);
+                return cosmic::task::none();
+            }
+        };
+        self.server_status = "starting".into();
+        self.clear_banner();
+        cosmic::task::future(async move {
+            if let Some(stop) = stop {
+                let _ = run_argv(stop).await;
+            }
+            Message::RemoteDone {
+                started: true,
+                result: run_argv(start).await,
+            }
+        })
+    }
+
+    fn remote_stop(&mut self, endpoint: &EndpointConfig) -> Task<Message> {
+        let stop = match launch::ssh_stop(&endpoint.ssh_host, &endpoint.remote_command) {
+            Ok(argv) => argv,
+            Err(err) => {
+                self.set_banner(err);
+                return cosmic::task::none();
+            }
+        };
+        cosmic::task::future(async move {
+            match run_argv(stop).await {
+                Ok(()) => Message::RemoteDone {
+                    started: false,
+                    result: Ok(()),
+                },
+                Err(err) if err.contains("exit status: 1") => Message::RemoteDone {
+                    started: false,
+                    result: Ok(()),
+                },
+                Err(err) => Message::RemoteDone {
+                    started: false,
+                    result: Err(err),
+                },
+            }
+        })
     }
 
     fn transcript(&self) -> Element<'_, Message> {
@@ -1814,21 +3086,6 @@ fn heading<'a>(level: HeadingLevel, text: String) -> Element<'a, Message> {
     }
 }
 
-fn picker<'a>(
-    labels: &'a [String],
-    index: usize,
-    on_select: fn(usize) -> Message,
-    width: Length,
-) -> Element<'a, Message> {
-    if labels.is_empty() {
-        return widget::text::caption("none").into();
-    }
-    let index = index.min(labels.len() - 1);
-    widget::dropdown(labels, Some(index), on_select)
-        .width(width)
-        .into()
-}
-
 fn dropdown_owned<'a>(
     labels: Vec<String>,
     index: usize,
@@ -1843,11 +3100,11 @@ fn dropdown_owned<'a>(
         .into()
 }
 
-fn one_line<'a>(text: String) -> Element<'a, Message> {
+fn one_line(text: String) -> Element<'static, Message> {
     widget::text::caption(text).wrapping(Wrapping::None).into()
 }
 
-fn ellipsis_line<'a>(text: String) -> Element<'a, Message> {
+fn one_line_fill(text: String) -> Element<'static, Message> {
     widget::text::caption(text)
         .width(Length::Fill)
         .wrapping(Wrapping::None)
@@ -1855,41 +3112,137 @@ fn ellipsis_line<'a>(text: String) -> Element<'a, Message> {
         .into()
 }
 
-const SIDEBAR_BREAK: f32 = 800.0;
-const STACK_BREAK: f32 = 640.0;
-const SERVER_ROW_BREAK: f32 = 1200.0;
-
-fn stack_layout(width: f32) -> bool {
-    width <= STACK_BREAK
+fn labeled<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
+    widget::Column::new()
+        .spacing(2)
+        .width(Length::Fill)
+        .push(widget::text::caption(label))
+        .push(control)
+        .into()
 }
 
-fn show_harness_row(width: f32, sidebar_open: bool) -> bool {
-    stack_layout(width) || !sidebar_open
+fn text_field<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+) -> Element<'a, Message> {
+    widget::text_input(placeholder, value)
+        .on_input(on_input)
+        .width(Length::Fill)
+        .into()
 }
 
-fn split_server_row(window_width: f32, sidebar_open: bool) -> bool {
-    let reserved = if sidebar_open { 320.0 } else { 0.0 };
-    window_width - reserved < SERVER_ROW_BREAK
+/// Three columns fit at 1280. Below this, one pane at a time.
+const COLUMN_BREAK: f32 = 1100.0;
+
+fn wide_columns(width: f32) -> bool {
+    width >= COLUMN_BREAK
 }
 
-/// `Some(open)` when the sidebar should be forced open or closed.
-fn sidebar_toggle(previous: f32, current: f32) -> Option<bool> {
-    let was_narrow = previous <= SIDEBAR_BREAK;
-    let now_narrow = current <= SIDEBAR_BREAK;
-    if was_narrow != now_narrow {
-        return Some(!now_narrow);
-    }
-    if previous > STACK_BREAK && current <= STACK_BREAK {
-        return Some(false);
-    }
-    None
+fn newest_first(updated: &[u64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..updated.len()).collect();
+    order.sort_by(|left, right| updated[*right].cmp(&updated[*left]).then(right.cmp(left)));
+    order
 }
 
-fn server_label(full: bool, word: &str) -> String {
-    if full {
-        format!("Local server: {word}")
+fn thread_title(exchanges: &[Exchange]) -> String {
+    let Some(text) = exchanges
+        .iter()
+        .find(|exchange| !exchange.user.trim().is_empty())
+        .map(|exchange| exchange.user.trim())
+    else {
+        return "New thread".into();
+    };
+    let line = text.lines().next().unwrap_or(text);
+    let count = line.chars().count();
+    if count > 72 {
+        let cut: String = line.chars().take(72).collect();
+        format!("{cut}…")
     } else {
-        capitalize(word)
+        line.to_string()
+    }
+}
+
+const CACHES: [&str; 3] = ["f16", "q8_0", "q4_0"];
+
+fn cache_name(index: usize) -> &'static str {
+    CACHES.get(index).copied().unwrap_or("q8_0")
+}
+
+fn cache_index(name: &str) -> usize {
+    CACHES.iter().position(|item| *item == name).unwrap_or(1)
+}
+
+fn vision_index(name: &str) -> usize {
+    match name {
+        "cpu" => 1,
+        "gpu" => 2,
+        _ => 0,
+    }
+}
+
+fn parse_opt_f32(text: &str) -> Option<f32> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        text.parse().ok()
+    }
+}
+
+fn parse_opt_u32(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        text.parse().ok()
+    }
+}
+
+fn remote_failure(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("timed out")
+        || lower.contains("could not resolve")
+        || lower.contains("connection refused")
+        || lower.contains("no route")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection closed")
+    {
+        REMOTE_UNREACHABLE.to_string()
+    } else {
+        err.to_string()
+    }
+}
+
+async fn run_argv(argv: Vec<String>) -> Result<(), String> {
+    let Some(program) = argv.first() else {
+        return Err("empty command".into());
+    };
+    let output = tokio::process::Command::new(program)
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                format!("{program} is not available")
+            } else {
+                err.to_string()
+            }
+        })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = crate::redact::redact(stderr.trim());
+        if stderr.is_empty() {
+            Err(format!(
+                "exit status: {}",
+                output.status.code().unwrap_or(1)
+            ))
+        } else {
+            Err(stderr)
+        }
     }
 }
 
@@ -1899,10 +3252,6 @@ fn capitalize(word: &str) -> String {
         Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
         None => String::new(),
     }
-}
-
-fn status_chip(word: &str, rate: &str, vram: &str) -> String {
-    format!("{} · {rate} · {vram}", capitalize(word))
 }
 
 fn should_retry_models(health_ok: bool, failed: bool, inflight: bool, demo: bool) -> bool {
@@ -2013,33 +3362,45 @@ fn code_block<'a>(code: String) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::{
-        panel_caps, should_retry_models, show_harness_row, sidebar_toggle, split_server_row,
-        stack_layout, status_chip,
+        newest_first, panel_caps, should_retry_models, thread_title, wide_columns, Exchange,
     };
 
     #[test]
-    fn narrow_tile_stacks_and_keeps_a_single_line_chip() {
-        assert!(stack_layout(480.0));
-        assert!(stack_layout(640.0));
-        assert!(!stack_layout(641.0));
-        assert!(split_server_row(1000.0, true));
-        assert!(split_server_row(1440.0, true));
-        assert!(!split_server_row(1440.0, false));
-        assert!(show_harness_row(800.0, false));
-        assert!(show_harness_row(480.0, true));
-        assert!(!show_harness_row(1440.0, true));
-        let chip = status_chip("running", "0.0 tok/s", "VRAM 4096/8192");
-        assert_eq!(chip, "Running · 0.0 tok/s · VRAM 4096/8192");
-        assert!(!chip.contains('\n'));
+    fn three_columns_at_1280_and_one_pane_when_narrow() {
+        assert!(wide_columns(1280.0));
+        assert!(wide_columns(1100.0));
+        assert!(!wide_columns(1099.0));
+        assert!(!wide_columns(640.0));
+        assert!(!wide_columns(480.0));
     }
 
     #[test]
-    fn sidebar_closes_below_800_and_again_when_entering_a_tile() {
-        assert_eq!(sidebar_toggle(1000.0, 800.0), Some(false));
-        assert_eq!(sidebar_toggle(800.0, 1000.0), Some(true));
-        assert_eq!(sidebar_toggle(700.0, 480.0), Some(false));
-        assert_eq!(sidebar_toggle(480.0, 700.0), None);
-        assert_eq!(sidebar_toggle(1440.0, 1440.0), None);
+    fn threads_list_newest_first() {
+        assert_eq!(newest_first(&[1, 5, 3]), vec![1, 2, 0]);
+        let exchanges = vec![Exchange {
+            harness: "Grok Build".into(),
+            user: "Read notes.md and draft a short status update.".into(),
+            assistant: String::new(),
+            error: String::new(),
+            stderr: String::new(),
+            stderr_open: false,
+        }];
+        assert_eq!(
+            thread_title(&exchanges),
+            "Read notes.md and draft a short status update."
+        );
+        assert_eq!(thread_title(&[]), "New thread");
+        let long = "x".repeat(80);
+        let exchanges = vec![Exchange {
+            harness: "Plain chat".into(),
+            user: long,
+            assistant: String::new(),
+            error: String::new(),
+            stderr: String::new(),
+            stderr_open: false,
+        }];
+        assert!(thread_title(&exchanges).ends_with('…'));
+        assert!(thread_title(&exchanges).chars().count() < 80);
     }
 
     #[test]

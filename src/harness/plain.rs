@@ -47,15 +47,19 @@ async fn run(
                 text,
                 model,
                 endpoint,
+                request,
             } => {
                 messages.push(ChatMessage {
                     role: "user".into(),
                     content: text,
                 });
                 let mut forwarded = |event| {
+                    if !request.show_reasoning && matches!(event, AgentEvent::ReasoningDelta(_)) {
+                        return;
+                    }
                     let _ = events.send(event);
                 };
-                match stream_chat(&endpoint, &model, &messages, &mut forwarded).await {
+                match stream_chat(&endpoint, &model, &messages, &request, &mut forwarded).await {
                     Ok(turn) => {
                         if !turn.content.is_empty() {
                             messages.push(ChatMessage {

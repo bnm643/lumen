@@ -51,7 +51,7 @@ struct PermWait {
 struct ModelSync {
     reported: String,
     /// Prompt waiting for `session/set_model` to finish.
-    queued: Option<String>,
+    queued: Option<(String, crate::launch::RequestParams)>,
     /// Model id sent in the outstanding `session/set_model` request.
     requested: String,
     /// True once the UI has been told it can send a prompt.
@@ -110,8 +110,7 @@ pub async fn drive_turn(launch: SessionLaunch, prompt: &str) -> Vec<AgentEvent> 
         } else {
             launch.base_url.clone()
         },
-        api_key_env: None,
-        default_model: None,
+        ..EndpointConfig::fallback()
     };
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -135,6 +134,7 @@ pub async fn drive_turn(launch: SessionLaunch, prompt: &str) -> Vec<AgentEvent> 
                     text: prompt.to_string(),
                     model: model.clone(),
                     endpoint: endpoint.clone(),
+                    request: crate::launch::RequestParams::default(),
                 })
                 .is_err()
             {
@@ -308,7 +308,7 @@ async fn run_acp(
                             })).await?;
                         }
                     }
-                    Some(PromptCmd::User { text, model, .. }) => {
+                    Some(PromptCmd::User { text, model, request, .. }) => {
                         let Some(session) = session_id.clone() else {
                             let _ = events.send(AgentEvent::Error(
                                 "the harness has no session yet".into(),
@@ -319,12 +319,12 @@ async fn run_acp(
                             continue;
                         };
                         if !model.is_empty() && model != models.reported {
-                            models.queued = Some(text);
+                            models.queued = Some((text, request));
                             models.requested = model.clone();
                             send_set_model(&mut stdin, &mut next_id, &mut pending, &session, &model).await?;
                             continue;
                         }
-                        send_prompt(&mut stdin, &mut next_id, &mut pending, &session, &text).await?;
+                        send_prompt(&mut stdin, &mut next_id, &mut pending, &session, &text, &request).await?;
                     }
                     Some(PromptCmd::Permission { request_key, option_id }) => {
                         if let Some(pos) = perms.iter().position(|item| item.key == request_key) {
@@ -394,19 +394,24 @@ async fn send_prompt(
     pending: &mut HashMap<i64, &'static str>,
     session: &str,
     text: &str,
+    request: &crate::launch::RequestParams,
 ) -> Result<(), String> {
     let id = *next_id;
     *next_id += 1;
+    let mut params = json!({
+        "sessionId": session,
+        "prompt": [{"type": "text", "text": text}]
+    });
+    if let Some(meta) = request.acp_meta() {
+        params["_meta"] = meta;
+    }
     write_msg(
         stdin,
         &json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "session/prompt",
-            "params": {
-                "sessionId": session,
-                "prompt": [{"type": "text", "text": text}]
-            }
+            "params": params
         }),
     )
     .await?;
@@ -480,9 +485,9 @@ async fn handle_message(
                 requested: models.requested.clone(),
                 reported: models.reported.clone(),
             });
-            if let Some(text) = models.queued.take() {
+            if let Some((text, request)) = models.queued.take() {
                 if let Some(session) = session_id.clone() {
-                    send_prompt(stdin, next_id, pending, &session, &text).await?;
+                    send_prompt(stdin, next_id, pending, &session, &text, &request).await?;
                 }
             } else {
                 models.ready = true;
@@ -570,9 +575,9 @@ async fn handle_message(
                 requested: models.requested.clone(),
                 reported: models.reported.clone(),
             });
-            if let Some(text) = models.queued.take() {
+            if let Some((text, request)) = models.queued.take() {
                 if let Some(session) = session_id.clone() {
-                    send_prompt(stdin, next_id, pending, &session, &text).await?;
+                    send_prompt(stdin, next_id, pending, &session, &text, &request).await?;
                 }
             } else {
                 models.ready = true;

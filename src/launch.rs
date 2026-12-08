@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Per-request sampling and the llama-server command built from a base argv.
+//!
+//! The base command keeps every flag this module does not own. Owned flags are
+//! removed and written again from the launch settings, so a preset cannot
+//! leave a stale context size beside the new one.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const REMOTE_UNREACHABLE: &str = "remote unreachable";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestParams {
+    /// `off`, `low`, `medium`, or `high`.
+    #[serde(default = "reasoning_off")]
+    pub reasoning: String,
+    #[serde(default = "default_true")]
+    pub show_reasoning: bool,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub system_prompt: String,
+}
+
+fn reasoning_off() -> String {
+    "off".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for RequestParams {
+    fn default() -> Self {
+        Self {
+            reasoning: reasoning_off(),
+            show_reasoning: true,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
+            max_tokens: None,
+            system_prompt: String::new(),
+        }
+    }
+}
+
+impl RequestParams {
+    pub fn reasoning_value(&self) -> Option<&str> {
+        match self.reasoning.as_str() {
+            "low" | "medium" | "high" => Some(self.reasoning.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn system_override(&self) -> Option<&str> {
+        let text = self.system_prompt.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Fields an ACP prompt can carry without restarting the harness.
+    pub fn acp_meta(&self) -> Option<Value> {
+        let mut meta = serde_json::Map::new();
+        if let Some(text) = self.system_override() {
+            meta.insert("systemPromptOverride".into(), json!(text));
+        }
+        if let Some(effort) = self.reasoning_value() {
+            meta.insert("reasoningEffort".into(), json!(effort));
+            meta.insert(
+                "chat_template_kwargs".into(),
+                json!({"reasoning_effort": effort}),
+            );
+        }
+        if let Some(value) = self.temperature {
+            meta.insert("temperature".into(), json!(value));
+        }
+        if let Some(value) = self.top_p {
+            meta.insert("top_p".into(), json!(value));
+        }
+        if let Some(value) = self.top_k {
+            meta.insert("top_k".into(), json!(value));
+        }
+        if let Some(value) = self.min_p {
+            meta.insert("min_p".into(), json!(value));
+        }
+        if let Some(value) = self.max_tokens {
+            meta.insert("max_tokens".into(), json!(value));
+        }
+        if meta.is_empty() {
+            None
+        } else {
+            Some(Value::Object(meta))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LaunchSettings {
+    #[serde(default = "default_ctx")]
+    pub ctx: u32,
+    #[serde(default = "default_cache")]
+    pub cache_k: String,
+    #[serde(default = "default_cache")]
+    pub cache_v: String,
+    #[serde(default = "default_true")]
+    pub flash_attn: bool,
+    #[serde(default = "default_layers")]
+    pub gpu_layers: u32,
+    #[serde(default)]
+    pub ot: Vec<String>,
+    #[serde(default = "default_threads")]
+    pub threads: u32,
+    #[serde(default = "default_parallel")]
+    pub parallel: u32,
+    #[serde(default)]
+    pub speculative: bool,
+    /// `off`, `cpu`, or `gpu`.
+    #[serde(default = "vision_off")]
+    pub vision: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+}
+
+fn default_ctx() -> u32 {
+    32768
+}
+fn default_cache() -> String {
+    "q8_0".into()
+}
+fn default_layers() -> u32 {
+    99
+}
+fn default_threads() -> u32 {
+    8
+}
+fn default_parallel() -> u32 {
+    1
+}
+fn vision_off() -> String {
+    "off".into()
+}
+fn default_port() -> u16 {
+    8080
+}
+
+impl Default for LaunchSettings {
+    fn default() -> Self {
+        Self {
+            ctx: default_ctx(),
+            cache_k: default_cache(),
+            cache_v: default_cache(),
+            flash_attn: true,
+            gpu_layers: default_layers(),
+            ot: Vec::new(),
+            threads: default_threads(),
+            parallel: default_parallel(),
+            speculative: false,
+            vision: vision_off(),
+            port: default_port(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Preset {
+    pub name: String,
+    #[serde(flatten)]
+    pub settings: LaunchSettings,
+}
+
+pub const CTX_PRESETS: &[(u32, &str)] = &[
+    (8192, "8K"),
+    (16384, "16K"),
+    (32768, "32K"),
+    (65536, "64K"),
+    (131072, "128K"),
+];
+
+pub fn ctx_label(ctx: u32) -> String {
+    CTX_PRESETS
+        .iter()
+        .find(|(size, _)| *size == ctx)
+        .map(|(_, label)| (*label).to_string())
+        .unwrap_or_else(|| format!("{ctx}"))
+}
+
+/// `exps` becomes `exps=CPU`. A value that already has `=` is kept.
+pub fn normalize_ot(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            if item.contains('=') {
+                item.to_string()
+            } else {
+                format!("{item}=CPU")
+            }
+        })
+        .collect()
+}
+
+pub fn parse_ot_list(text: &str) -> Vec<String> {
+    normalize_ot(
+        &text
+            .split([',', '\n'])
+            .map(|item| item.trim().to_string())
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub fn vram_hot(used: u64, total: u64) -> bool {
+    total > 0 && used.saturating_mul(100) >= total.saturating_mul(95)
+}
+
+const VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--ctx-size",
+    "--cache-type-k",
+    "--cache-type-v",
+    "-ngl",
+    "--n-gpu-layers",
+    "-ot",
+    "--override-tensor",
+    "-t",
+    "--threads",
+    "-np",
+    "--parallel",
+    "--spec-type",
+    "--port",
+    "--mmproj",
+];
+
+const BOOL_FLAGS: &[&str] = &["--mmproj-offload", "--no-mmproj-offload"];
+
+fn flag_name(token: &str) -> &str {
+    token.split_once('=').map(|(name, _)| name).unwrap_or(token)
+}
+
+fn is_switch(token: &str) -> bool {
+    token.starts_with('-') && token != "-"
+}
+
+/// Rebuild `base` with the launch settings applied.
+///
+/// Flags this function owns are stripped, including a repeated `-ot` list.
+/// Every other token stays in its original place, then the settings are
+/// appended.
+pub fn build_command(base: &[String], settings: &LaunchSettings) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut index = 0;
+    while index < base.len() {
+        let token = &base[index];
+        let name = flag_name(token);
+        if name == "--flash-attn" || name == "-fa" {
+            index += 1;
+            if !token.contains('=') {
+                if let Some(next) = base.get(index) {
+                    if matches!(next.as_str(), "on" | "off" | "auto") {
+                        index += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if BOOL_FLAGS.contains(&name) {
+            index += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&name) {
+            let drop_mmproj = name == "--mmproj" && settings.vision == "off";
+            let owned = name != "--mmproj" || drop_mmproj;
+            if owned {
+                index += 1;
+                if !token.contains('=') {
+                    if base.get(index).is_some_and(|next| !is_switch(next)) {
+                        index += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        kept.push(token.clone());
+        index += 1;
+    }
+    kept.push("--ctx-size".into());
+    kept.push(settings.ctx.to_string());
+    kept.push("--cache-type-k".into());
+    kept.push(settings.cache_k.clone());
+    kept.push("--cache-type-v".into());
+    kept.push(settings.cache_v.clone());
+    kept.push("--flash-attn".into());
+    kept.push(if settings.flash_attn { "on" } else { "off" }.into());
+    kept.push("--n-gpu-layers".into());
+    kept.push(settings.gpu_layers.to_string());
+    for item in normalize_ot(&settings.ot) {
+        kept.push("--override-tensor".into());
+        kept.push(item);
+    }
+    kept.push("--threads".into());
+    kept.push(settings.threads.to_string());
+    kept.push("--parallel".into());
+    kept.push(settings.parallel.to_string());
+    kept.push("--spec-type".into());
+    kept.push(
+        if settings.speculative {
+            "draft-simple"
+        } else {
+            "none"
+        }
+        .into(),
+    );
+    if settings.vision == "gpu" {
+        kept.push("--mmproj-offload".into());
+    } else if settings.vision == "cpu" {
+        kept.push("--no-mmproj-offload".into());
+    }
+    kept.push("--port".into());
+    kept.push(settings.port.to_string());
+    kept
+}
+
+pub fn command_preview(argv: &[String]) -> String {
+    argv.iter()
+        .map(|token| {
+            if token.contains(' ') {
+                format!("\"{token}\"")
+            } else {
+                token.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn ssh_host_ok(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() || host.len() > 200 {
+        return false;
+    }
+    host.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '@'))
+        && !host.contains('@')
+        || host.matches('@').count() == 1
+            && host
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '@'))
+}
+
+fn ssh_base(host: &str) -> Vec<String> {
+    vec![
+        "ssh".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        host.trim().into(),
+        "--".into(),
+    ]
+}
+
+/// Start argv. `-f` asks ssh to background after authentication so the window
+/// does not hold the remote process. No password is included.
+pub fn ssh_start(host: &str, remote: &[String]) -> Result<Vec<String>, String> {
+    if !ssh_host_ok(host) {
+        return Err("ssh host must be a hostname, not a password".into());
+    }
+    if remote.is_empty() {
+        return Err("remote command is empty".into());
+    }
+    let mut argv = vec![
+        "ssh".into(),
+        "-f".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        host.trim().into(),
+        "--".into(),
+    ];
+    argv.extend(remote.iter().cloned());
+    Ok(argv)
+}
+
+/// Stop argv. Signals only the remote program name (`pkill -x`), not a shell.
+pub fn ssh_stop(host: &str, remote: &[String]) -> Result<Vec<String>, String> {
+    if !ssh_host_ok(host) {
+        return Err("ssh host must be a hostname, not a password".into());
+    }
+    let program = remote
+        .first()
+        .map(|token| {
+            std::path::Path::new(token)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(token)
+                .to_string()
+        })
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .ok_or_else(|| "remote command is empty".to_string())?;
+    let mut argv = ssh_base(host);
+    argv.extend(["pkill".into(), "-TERM".into(), "-x".into(), program]);
+    Ok(argv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_command, normalize_ot, ssh_start, ssh_stop, vram_hot, LaunchSettings, RequestParams,
+    };
+
+    #[test]
+    fn command_keeps_unknown_flags_and_rewrites_ot() {
+        let base = vec![
+            "llama-server".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "-m".into(),
+            "/path/to/model.gguf".into(),
+            "--port".into(),
+            "8080".into(),
+            "-c".into(),
+            "4096".into(),
+            "--weird-flag".into(),
+            "keep".into(),
+            "-ot".into(),
+            "old=CPU".into(),
+            "--flash-attn".into(),
+            "auto".into(),
+        ];
+        let mut settings = LaunchSettings::default();
+        settings.ctx = 32768;
+        settings.port = 8091;
+        settings.ot = vec!["exps".into(), "blk.12=CPU".into()];
+        settings.flash_attn = true;
+        settings.speculative = false;
+        settings.vision = "off".into();
+        let built = build_command(&base, &settings);
+        assert_eq!(built[0], "llama-server");
+        assert!(built.windows(2).any(|pair| pair == ["--host", "127.0.0.1"]));
+        assert!(built
+            .windows(2)
+            .any(|pair| pair == ["-m", "/path/to/model.gguf"]));
+        assert!(built
+            .windows(2)
+            .any(|pair| pair == ["--weird-flag", "keep"]));
+        assert!(built.windows(2).any(|pair| pair == ["--ctx-size", "32768"]));
+        assert!(!built.iter().any(|token| token == "4096"));
+        assert!(!built.iter().any(|token| token == "old=CPU"));
+        let ports: Vec<_> = built
+            .windows(2)
+            .filter(|pair| pair[0] == "--port")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(ports, vec!["8091"]);
+        assert!(built
+            .windows(2)
+            .any(|pair| pair == ["--override-tensor", "exps=CPU"]));
+        assert!(built
+            .windows(2)
+            .any(|pair| pair == ["--override-tensor", "blk.12=CPU"]));
+        assert!(built.windows(2).any(|pair| pair == ["--flash-attn", "on"]));
+        assert!(built.windows(2).any(|pair| pair == ["--spec-type", "none"]));
+        assert!(!built.iter().any(|token| token == "--mmproj-offload"));
+    }
+
+    #[test]
+    fn vision_gpu_keeps_mmproj_and_offloads() {
+        let base = vec![
+            "llama-server".into(),
+            "--mmproj".into(),
+            "/path/to/mmproj.gguf".into(),
+        ];
+        let mut settings = LaunchSettings::default();
+        settings.vision = "gpu".into();
+        let built = build_command(&base, &settings);
+        assert!(built
+            .windows(2)
+            .any(|pair| pair == ["--mmproj", "/path/to/mmproj.gguf"]));
+        assert!(built.iter().any(|token| token == "--mmproj-offload"));
+        settings.vision = "off".into();
+        let off = build_command(&base, &settings);
+        assert!(!off.iter().any(|token| token == "--mmproj"));
+        assert!(!off.iter().any(|token| token.contains("mmproj.gguf")));
+    }
+
+    #[test]
+    fn ot_list_defaults_to_cpu() {
+        assert_eq!(
+            normalize_ot(&["exps".into(), " blk.3=CPU ".into(), "".into()]),
+            vec!["exps=CPU".to_string(), "blk.3=CPU".to_string()]
+        );
+    }
+
+    #[test]
+    fn vram_warns_over_95_percent() {
+        assert!(vram_hot(96, 100));
+        assert!(vram_hot(9500, 10000));
+        assert!(!vram_hot(94, 100));
+        assert!(!vram_hot(0, 0));
+    }
+
+    #[test]
+    fn ssh_uses_keys_and_not_a_password() {
+        let start = ssh_start(
+            "media-box",
+            &["llama-server".into(), "--port".into(), "8091".into()],
+        )
+        .unwrap();
+        assert!(start.iter().any(|token| token == "BatchMode=yes"));
+        assert!(start.iter().any(|token| token == "media-box"));
+        assert!(start.iter().any(|token| token == "llama-server"));
+        assert!(!start.iter().any(|token| token.contains("password")));
+        let stop = ssh_stop("media-box", &["/usr/local/bin/llama-server".into()]).unwrap();
+        assert!(stop.windows(4).any(|part| {
+            part[0] == "pkill" && part[1] == "-TERM" && part[2] == "-x" && part[3] == "llama-server"
+        }));
+        assert!(ssh_start("bad host", &["llama-server".into()]).is_err());
+    }
+
+    #[test]
+    fn request_meta_skips_reasoning_when_off() {
+        let mut params = RequestParams::default();
+        assert!(params.acp_meta().is_none());
+        params.reasoning = "medium".into();
+        params.temperature = Some(0.2);
+        let meta = params.acp_meta().unwrap();
+        assert_eq!(meta["reasoningEffort"], "medium");
+        let temperature = meta["temperature"].as_f64().unwrap();
+        assert!((temperature - 0.2).abs() < 1e-5);
+    }
+}
