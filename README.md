@@ -1,5 +1,9 @@
 # Lumen
 
+![Lumen with the Run on picker and the harness list](docs/screenshot.png)
+
+*Threads on the left, the chat in the middle, and Run on, harness, model, and settings on the right.*
+
 Lumen is a small COSMIC desktop app for running and watching **local** AI
 agents on one computer. It uses [libcosmic](https://github.com/pop-os/libcosmic),
 so it follows the system theme the same way COSMIC Settings does.
@@ -435,6 +439,12 @@ not up, Send starts `[server].command` and waits for `/health` before the
 harness sees the prompt. When that server cannot be started, Send stops
 immediately with "Local server not running" instead of leaving the harness
 to retry.
+
+## Screenshots
+
+![Model list showing xAI / grok-4 with the key status line](docs/key-status.png)
+
+*A cloud endpoint reports its key status (here, key missing) under the model name. The key itself is never shown.*
 
 ## Privacy
 
