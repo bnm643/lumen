@@ -158,6 +158,39 @@ pub struct HarnessConfig {
     /// Argv template appended at spawn. `{model}`, `{endpoint}`, `{base_url}`.
     #[serde(default)]
     pub model_arg: Option<String>,
+    /// `endpoints`, `native`, or `both`. Empty means endpoints.
+    /// Plain chat always uses endpoints.
+    #[serde(default)]
+    pub models: String,
+}
+
+/// Which model list a harness may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelMode {
+    Endpoints,
+    Native,
+    Both,
+}
+
+impl HarnessConfig {
+    pub fn model_mode(&self) -> ModelMode {
+        if self.kind == "plain" {
+            return ModelMode::Endpoints;
+        }
+        match self.models.as_str() {
+            "native" => ModelMode::Native,
+            "both" => ModelMode::Both,
+            _ => ModelMode::Endpoints,
+        }
+    }
+
+    pub fn accepts_endpoints(&self) -> bool {
+        matches!(self.model_mode(), ModelMode::Endpoints | ModelMode::Both)
+    }
+
+    pub fn accepts_native(&self) -> bool {
+        matches!(self.model_mode(), ModelMode::Native | ModelMode::Both)
+    }
 }
 
 /// One computer the ACP harness can run on, reached over SSH stdio.
@@ -391,15 +424,37 @@ mod tests {
         assert!(cloud.command.iter().all(
             |part| !part.contains("GROK_HOME") && !part.to_ascii_lowercase().contains("token")
         ));
+        let opencode = config
+            .harnesses
+            .iter()
+            .find(|item| item.id == "opencode")
+            .unwrap();
+        assert_eq!(opencode.command, vec!["opencode".to_string(), "acp".into()]);
+        assert_eq!(opencode.model_mode(), super::ModelMode::Both);
         assert_eq!(
             config
                 .harnesses
                 .iter()
-                .find(|item| item.id == "opencode")
+                .find(|item| item.id == "grok-cloud")
                 .unwrap()
-                .command,
-            vec!["opencode".to_string(), "acp".into()]
+                .model_mode(),
+            super::ModelMode::Native
         );
+        assert_eq!(
+            config
+                .harnesses
+                .iter()
+                .find(|item| item.id == "cursor")
+                .unwrap()
+                .model_mode(),
+            super::ModelMode::Native
+        );
+        assert!(config
+            .harnesses
+            .iter()
+            .find(|item| item.id == "grok")
+            .unwrap()
+            .accepts_endpoints());
         assert_eq!(
             config
                 .harnesses

@@ -68,6 +68,10 @@ pub enum AgentEvent {
         requested: String,
         reported: String,
     },
+    /// Catalog from `session/new` or `session/set_config_option`. Id, then label.
+    NativeModels {
+        models: Vec<(String, String)>,
+    },
     Exited,
 }
 

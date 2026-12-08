@@ -9,6 +9,7 @@ pub mod harness;
 pub mod history;
 pub mod http_client;
 pub mod launch;
+pub mod models;
 pub mod openai;
 pub mod redact;
 pub mod server;

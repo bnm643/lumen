@@ -150,6 +150,9 @@ always_approve = true
 # [harness.grok.env]
 # GROK_HOME = "/home/user/grok-local"
 command = ["grok", "agent", "--always-approve", "stdio"]
+# endpoints: Lumen's OpenAI-compatible servers. native: the harness catalog.
+# both: show the two groups. Plain chat is always endpoints.
+models = "endpoints"
 # Optional argv inserted when the process starts. A trailing "stdio" stays last.
 # Placeholders: {model} {endpoint} {base_url}
 # model_arg = "--model {model}"
@@ -162,6 +165,7 @@ id = "grok-cloud"
 label = "Grok Build (cloud)"
 kind = "acp"
 always_approve = true
+models = "native"
 command = ["grok", "agent", "--always-approve", "stdio"]
 
 # OpenCode's built-in ACP server. Install in the user account, then sign in
@@ -171,6 +175,7 @@ id = "opencode"
 label = "OpenCode"
 kind = "acp"
 always_approve = true
+models = "both"
 command = ["opencode", "acp"]
 
 # Cursor CLI speaks ACP. Current installs use `agent acp`. An older install
@@ -182,6 +187,7 @@ id = "cursor"
 label = "Cursor"
 kind = "acp"
 always_approve = true
+models = "native"
 command = ["agent", "acp"]
 
 [[harnesses]]
@@ -189,6 +195,7 @@ id = "hermes"
 label = "Hermes"
 kind = "acp"
 always_approve = true
+models = "both"
 # Hermes Agent serves ACP. Any of these work once that extra is installed:
 #   hermes acp
 #   hermes-acp

@@ -50,12 +50,19 @@ struct PermWait {
 
 struct ModelSync {
     reported: String,
-    /// Prompt waiting for `session/set_model` to finish.
+    /// Prompt waiting for a model switch to finish.
     queued: Option<(String, crate::launch::RequestParams)>,
-    /// Model id sent in the outstanding `session/set_model` request.
+    /// Model id the window asked for.
     requested: String,
     /// True once the UI has been told it can send a prompt.
     ready: bool,
+    /// Use `session/set_config_option` when the agent advertised one.
+    use_config: bool,
+    config_id: String,
+    /// OpenCode takes a bare string. The spec takes `{ type, value }`.
+    string_value: bool,
+    /// True after a config-option call failed and we tried `session/set_model`.
+    tried_legacy: bool,
 }
 
 struct Guard {
@@ -276,6 +283,10 @@ async fn run_acp(
         queued: None,
         requested: launch.model.clone(),
         ready: false,
+        use_config: false,
+        config_id: "model".into(),
+        string_value: false,
+        tried_legacy: false,
     };
     let mut closed_by_client = false;
 
@@ -292,7 +303,8 @@ async fn run_acp(
                 "clientInfo": {"name": "lumen", "version": env!("CARGO_PKG_VERSION")},
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false
+                    "terminal": false,
+                    "_meta": {"parameterizedModelPicker": true}
                 }
             }
         }),
@@ -378,7 +390,7 @@ async fn run_acp(
                         if !model.is_empty() && model != models.reported {
                             models.queued = Some((text, request));
                             models.requested = model.clone();
-                            send_set_model(&mut stdin, &mut next_id, &mut pending, &session, &model).await?;
+                            send_model_switch(&mut stdin, &mut next_id, &mut pending, &session, &models).await?;
                             continue;
                         }
                         send_prompt(&mut stdin, &mut next_id, &mut pending, &session, &text, &request).await?;
@@ -422,6 +434,59 @@ fn current_model_id(result: &Value) -> String {
         .to_string()
 }
 
+async fn send_model_switch(
+    stdin: &mut BufWriter<ChildStdin>,
+    next_id: &mut i64,
+    pending: &mut HashMap<i64, &'static str>,
+    session: &str,
+    models: &ModelSync,
+) -> Result<(), String> {
+    if models.use_config {
+        send_set_config(
+            stdin,
+            next_id,
+            pending,
+            session,
+            &models.config_id,
+            &models.requested,
+            models.string_value,
+        )
+        .await
+    } else {
+        send_set_model(stdin, next_id, pending, session, &models.requested).await
+    }
+}
+
+async fn send_set_config(
+    stdin: &mut BufWriter<ChildStdin>,
+    next_id: &mut i64,
+    pending: &mut HashMap<i64, &'static str>,
+    session: &str,
+    config_id: &str,
+    model: &str,
+    string_value: bool,
+) -> Result<(), String> {
+    let id = *next_id;
+    *next_id += 1;
+    let value = if string_value {
+        json!(model)
+    } else {
+        json!({"type": "id", "value": model})
+    };
+    write_msg(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_config_option",
+            "params": {"sessionId": session, "configId": config_id, "value": value}
+        }),
+    )
+    .await?;
+    pending.insert(id, "session/set_config_option");
+    Ok(())
+}
+
 async fn send_set_model(
     stdin: &mut BufWriter<ChildStdin>,
     next_id: &mut i64,
@@ -442,6 +507,61 @@ async fn send_set_model(
     )
     .await?;
     pending.insert(id, "session/set_model");
+    Ok(())
+}
+
+fn note_catalog(result: &Value, models: &mut ModelSync, events: &UnboundedSender<AgentEvent>) {
+    let catalog = crate::models::session_models(result);
+    if !catalog.models.is_empty() {
+        let _ = events.send(AgentEvent::NativeModels {
+            models: catalog
+                .models
+                .iter()
+                .map(|model| (model.id.clone(), model.name.clone()))
+                .collect(),
+        });
+    }
+    if !catalog.current.is_empty() {
+        models.reported = catalog.current;
+    }
+    if let crate::models::ModelSwitch::Config {
+        config_id,
+        string_value,
+    } = catalog.switch
+    {
+        if !catalog.models.is_empty() {
+            models.use_config = true;
+            models.config_id = config_id;
+            models.string_value = string_value;
+        }
+    }
+    // Always ask for the selected id. An id that is missing from the catalog
+    // is still sent: skipping it left the agent on its default while the
+    // window showed the selection. The label uses only an id the agent returns.
+    let want = models.requested.trim();
+    models.ready = want.is_empty() || want == models.reported;
+}
+
+async fn settle_model(
+    stdin: &mut BufWriter<ChildStdin>,
+    next_id: &mut i64,
+    pending: &mut HashMap<i64, &'static str>,
+    session_id: &Option<String>,
+    models: &mut ModelSync,
+    events: &UnboundedSender<AgentEvent>,
+) -> Result<(), String> {
+    let _ = events.send(AgentEvent::SessionModel {
+        requested: models.requested.clone(),
+        reported: models.reported.clone(),
+    });
+    if let Some((text, request)) = models.queued.take() {
+        if let Some(session) = session_id.clone() {
+            send_prompt(stdin, next_id, pending, &session, &text, &request).await?;
+        }
+    } else {
+        models.ready = true;
+        let _ = events.send(AgentEvent::Ready);
+    }
     Ok(())
 }
 
@@ -539,19 +659,19 @@ async fn handle_message(
     };
     let kind = pending.remove(&id).unwrap_or("response");
     if let Some(err) = message.get("error") {
-        if kind == "session/set_model" {
-            let _ = events.send(AgentEvent::SessionModel {
-                requested: models.requested.clone(),
-                reported: models.reported.clone(),
-            });
-            if let Some((text, request)) = models.queued.take() {
+        if kind == "session/set_config_option" && !models.tried_legacy {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+            if code == -32601 || code == -32602 {
+                models.tried_legacy = true;
+                models.use_config = false;
                 if let Some(session) = session_id.clone() {
-                    send_prompt(stdin, next_id, pending, &session, &text, &request).await?;
+                    send_set_model(stdin, next_id, pending, &session, &models.requested).await?;
+                    return Ok(None);
                 }
-            } else {
-                models.ready = true;
-                let _ = events.send(AgentEvent::Ready);
             }
+        }
+        if kind == "session/set_model" || kind == "session/set_config_option" {
+            settle_model(stdin, next_id, pending, session_id, models, events).await?;
             return Ok(None);
         }
         let fatal = matches!(kind, "initialize" | "session/new");
@@ -610,38 +730,34 @@ async fn handle_message(
                 return Ok(Some("the harness did not return a session id".into()));
             }
             *session_id = Some(id.clone());
-            models.reported = current_model_id(&result);
-            let want = models.requested.trim();
-            if !want.is_empty() && want != models.reported {
-                send_set_model(stdin, next_id, pending, &id, want).await?;
+            note_catalog(&result, models, events);
+            if models.reported.is_empty() {
+                models.reported = current_model_id(&result);
+            }
+            if models.ready {
+                settle_model(stdin, next_id, pending, session_id, models, events).await?;
             } else {
-                let _ = events.send(AgentEvent::SessionModel {
-                    requested: models.requested.clone(),
-                    reported: models.reported.clone(),
-                });
-                models.ready = true;
-                let _ = events.send(AgentEvent::Ready);
+                send_model_switch(stdin, next_id, pending, &id, models).await?;
             }
         }
-        "session/set_model" => {
-            let reported = current_model_id(&result);
-            if !reported.is_empty() {
-                models.reported = reported;
-            } else if !models.requested.is_empty() {
-                models.reported = models.requested.clone();
+        "session/set_model" | "session/set_config_option" => {
+            let catalog = crate::models::session_models(&result);
+            if !catalog.models.is_empty() {
+                let _ = events.send(AgentEvent::NativeModels {
+                    models: catalog
+                        .models
+                        .iter()
+                        .map(|model| (model.id.clone(), model.name.clone()))
+                        .collect(),
+                });
             }
-            let _ = events.send(AgentEvent::SessionModel {
-                requested: models.requested.clone(),
-                reported: models.reported.clone(),
-            });
-            if let Some((text, request)) = models.queued.take() {
-                if let Some(session) = session_id.clone() {
-                    send_prompt(stdin, next_id, pending, &session, &text, &request).await?;
-                }
-            } else {
-                models.ready = true;
-                let _ = events.send(AgentEvent::Ready);
+            let echoed = current_model_id(&result);
+            if !catalog.current.is_empty() {
+                models.reported = catalog.current;
+            } else if !echoed.is_empty() {
+                models.reported = echoed;
             }
+            settle_model(stdin, next_id, pending, session_id, models, events).await?;
         }
         "prompt" => {
             if let Some((input_tokens, output_tokens)) = crate::events::usage_counts(&result) {
@@ -962,5 +1078,61 @@ async fn next_frame(
                 .map_err(|_| "truncated agent frame".to_string())?;
             return Ok(Some(buf));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{note_catalog, ModelSync};
+    use serde_json::json;
+
+    fn sync(requested: &str) -> ModelSync {
+        ModelSync {
+            reported: String::new(),
+            queued: None,
+            requested: requested.into(),
+            ready: false,
+            use_config: false,
+            config_id: String::new(),
+            string_value: false,
+            tried_legacy: false,
+        }
+    }
+
+    #[test]
+    fn a_model_missing_from_the_catalog_is_still_requested() {
+        let result = json!({
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "currentValue": "opencode/big-pickle",
+                "options": [{
+                    "value": "opencode/big-pickle",
+                    "name": "opencode/big-pickle"
+                }]
+            }]
+        });
+        let mut models = sync("grok-4");
+        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+        note_catalog(&result, &mut models, &events);
+        assert!(!models.ready, "the selected id has to be sent");
+        assert!(models.use_config);
+        assert!(models.string_value);
+        assert_eq!(models.reported, "opencode/big-pickle");
+    }
+
+    #[test]
+    fn a_matching_report_does_not_send_another_switch() {
+        let result = json!({
+            "models": {
+                "currentModelId": "inkling",
+                "availableModels": [{"modelId": "inkling", "name": "Inkling"}]
+            }
+        });
+        let mut models = sync("inkling");
+        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+        note_catalog(&result, &mut models, &events);
+        assert!(models.ready);
+        assert_eq!(models.reported, "inkling");
     }
 }

@@ -129,7 +129,11 @@ struct Thread {
     id: u64,
     title: String,
     harness: String,
+    /// Model the user asked for. The row does not display this.
     model: String,
+    /// Model id the harness reported for this thread. Empty until it does.
+    #[serde(default)]
+    reported_model: String,
     updated: u64,
     exchanges: Vec<Exchange>,
     #[serde(default)]
@@ -139,6 +143,12 @@ struct Thread {
     /// Machine id. Empty means this computer.
     #[serde(default)]
     machine: String,
+    /// Hidden from the main list. The thread file still has it.
+    #[serde(default)]
+    archived: bool,
+    /// A renamed title is kept when the conversation grows.
+    #[serde(default)]
+    renamed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,7 +202,6 @@ struct App {
     model_index: usize,
     endpoint_labels: Vec<String>,
     model_labels: Vec<String>,
-    model_status: String,
     input: String,
     exchanges: Vec<Exchange>,
     pending_user: Option<String>,
@@ -201,7 +210,6 @@ struct App {
     stderr_tail: String,
     run_failed: bool,
     hold_for_server: bool,
-    session_model_line: String,
     key_line: String,
     usage_line: String,
     live_reply: String,
@@ -248,6 +256,14 @@ struct App {
     models_by_endpoint: Vec<Vec<String>>,
     choice_endpoint: Vec<usize>,
     choice_model: Vec<usize>,
+    choice_native: Vec<Option<String>>,
+    choice_header: Vec<bool>,
+    native_models: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    thread_menu: Option<u64>,
+    delete_confirm: Option<u64>,
+    rename_for: Option<u64>,
+    rename_text: String,
+    show_archived: bool,
     remote_line: String,
     reasoning_choice: usize,
     show_reasoning: bool,
@@ -303,6 +319,20 @@ enum Message {
     PermissionChosen(u64, String),
     NewThread,
     OpenThread(u64),
+    ThreadMenu(u64),
+    ArchiveThread(u64),
+    UnarchiveThread(u64),
+    AskDelete(u64),
+    CancelDelete,
+    ConfirmDelete,
+    StartRename(u64),
+    RenameText(String),
+    CommitRename,
+    ToggleArchived,
+    NativeListed {
+        id: String,
+        models: Vec<(String, String)>,
+    },
     ShowPane(u8),
     ToggleLeft,
     ToggleRight,
@@ -396,11 +426,6 @@ impl Application for App {
             model_index: 0,
             endpoint_labels,
             model_labels: vec![fallback_model],
-            model_status: if flags.demo {
-                "Inkling · inkling".into()
-            } else {
-                "Looking up models…".into()
-            },
             input: String::new(),
             exchanges: Vec::new(),
             pending_user: None,
@@ -409,7 +434,6 @@ impl Application for App {
             stderr_tail: String::new(),
             run_failed: false,
             hold_for_server: false,
-            session_model_line: String::new(),
             key_line: String::new(),
             usage_line: String::new(),
             live_reply: String::new(),
@@ -455,10 +479,18 @@ impl Application for App {
             pane: Pane::Center,
             left_open: true,
             right_open: true,
-            settings_open: true,
+            settings_open: false,
             models_by_endpoint: Vec::new(),
             choice_endpoint: Vec::new(),
             choice_model: Vec::new(),
+            choice_native: Vec::new(),
+            choice_header: Vec::new(),
+            native_models: std::collections::BTreeMap::new(),
+            thread_menu: None,
+            delete_confirm: None,
+            rename_for: None,
+            rename_text: String::new(),
+            show_archived: false,
             remote_line: String::new(),
             reasoning_choice: 0,
             show_reasoning: true,
@@ -554,7 +586,24 @@ impl Application for App {
                 cosmic::task::none()
             }
             Message::Model(index) => {
+                if self.choice_header.get(index).copied().unwrap_or(false) {
+                    return cosmic::task::none();
+                }
+                let previous = self.selected_model();
                 self.model_index = index;
+                if self.selected_model() != previous {
+                    self.clear_reported();
+                }
+                let native = self
+                    .choice_native
+                    .get(index)
+                    .and_then(|item| item.as_ref())
+                    .is_some();
+                if native {
+                    self.note_model_status();
+                    self.touch_thread_meta();
+                    return cosmic::task::none();
+                }
                 if let Some(&endpoint) = self.choice_endpoint.get(index) {
                     let changed = endpoint != self.endpoint_index;
                     self.endpoint_index = endpoint;
@@ -573,12 +622,15 @@ impl Application for App {
                 if previous != self.active_id() {
                     self.stop_harness();
                     self.session_machine.clear();
+                    self.clear_reported();
                     if !self.demo {
                         self.harness_status = "Idle".into();
                     }
                 }
+                self.rebuild_choices();
                 self.touch_thread_meta();
-                self.update_title()
+                let refresh = self.refresh_native_models();
+                cosmic::task::batch(vec![self.update_title(), refresh])
             }
             Message::Machine(index) => {
                 let index = index.min(self.config.machines.len());
@@ -587,6 +639,7 @@ impl Application for App {
                     if self.cmd_tx.is_some() {
                         self.stop_harness();
                         self.session_machine.clear();
+                        self.clear_reported();
                         if !self.demo {
                             self.harness_status = "Idle".into();
                         }
@@ -699,6 +752,77 @@ impl Application for App {
             }
             Message::OpenThread(id) => {
                 self.open_thread(id);
+                cosmic::task::none()
+            }
+            Message::ThreadMenu(id) => {
+                self.delete_confirm = None;
+                self.rename_for = None;
+                self.thread_menu = if self.thread_menu == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+                cosmic::task::none()
+            }
+            Message::ArchiveThread(id) => {
+                self.archive_thread(id);
+                cosmic::task::none()
+            }
+            Message::UnarchiveThread(id) => {
+                self.unarchive_thread(id);
+                cosmic::task::none()
+            }
+            Message::AskDelete(id) => {
+                self.delete_confirm = Some(id);
+                self.rename_for = None;
+                cosmic::task::none()
+            }
+            Message::CancelDelete => {
+                self.delete_confirm = None;
+                cosmic::task::none()
+            }
+            Message::ConfirmDelete => {
+                if let Some(id) = self.delete_confirm.take() {
+                    self.delete_thread(id);
+                }
+                cosmic::task::none()
+            }
+            Message::StartRename(id) => {
+                self.rename_text = self
+                    .threads
+                    .iter()
+                    .find(|thread| thread.id == id)
+                    .map(|thread| thread.title.clone())
+                    .unwrap_or_default();
+                self.rename_for = Some(id);
+                self.delete_confirm = None;
+                cosmic::task::none()
+            }
+            Message::RenameText(text) => {
+                self.rename_text = text;
+                cosmic::task::none()
+            }
+            Message::CommitRename => {
+                self.commit_rename();
+                cosmic::task::none()
+            }
+            Message::ToggleArchived => {
+                self.show_archived = !self.show_archived;
+                self.thread_menu = None;
+                self.delete_confirm = None;
+                self.rename_for = None;
+                cosmic::task::none()
+            }
+            Message::NativeListed { id, models } => {
+                if !models.is_empty()
+                    && self
+                        .native_models
+                        .get(&id)
+                        .is_none_or(|list| list.is_empty())
+                {
+                    self.native_models.insert(id, models);
+                    self.rebuild_choices();
+                }
                 cosmic::task::none()
             }
             Message::ShowPane(index) => {
@@ -932,6 +1056,12 @@ impl Application for App {
                         .width(Length::Fixed(300.0))
                         .height(Length::Fill),
                 );
+            } else {
+                row = row.push(
+                    widget::container(self.agent_rail())
+                        .width(Length::Fixed(48.0))
+                        .height(Length::Fill),
+                );
             }
             row.into()
         } else {
@@ -1007,6 +1137,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             title: "List the open items.".into(),
             harness: "Hermes".into(),
             model: "qwen".into(),
+            reported_model: "qwen".into(),
             updated: 1,
             exchanges: vec![Exchange {
                 harness: "Hermes".into(),
@@ -1020,21 +1151,58 @@ The notes file is the source for this update. Read it first, then summarize the 
             reasoning: String::new(),
             tools: Vec::new(),
             machine: "gpu".into(),
+            archived: false,
+            renamed: false,
         };
         let current = Thread {
             id: 2,
             title: thread_title(&self.exchanges),
             harness: "Grok Build".into(),
             model: "inkling".into(),
+            reported_model: "inkling".into(),
             updated: 2,
             exchanges: self.exchanges.clone(),
             reasoning: self.reasoning.clone(),
             tools: self.tools.clone(),
             machine: String::new(),
+            archived: false,
+            renamed: false,
         };
-        self.threads = vec![older, current];
+        let archived = Thread {
+            id: 3,
+            title: "Draft the release note.".into(),
+            harness: "OpenCode".into(),
+            model: "opencode/deepseek-v4.1-flash-free".into(),
+            reported_model: "opencode/deepseek-v4.1-flash-free".into(),
+            updated: 0,
+            exchanges: vec![Exchange {
+                harness: "OpenCode".into(),
+                user: "Draft the release note.".into(),
+                assistant: "The note is a short list of changes.".into(),
+                error: String::new(),
+                stderr: String::new(),
+                stderr_open: false,
+                usage: String::new(),
+            }],
+            reasoning: String::new(),
+            tools: Vec::new(),
+            machine: String::new(),
+            archived: true,
+            renamed: true,
+        };
+        self.native_models.insert(
+            "opencode".into(),
+            vec![
+                (
+                    "opencode/deepseek-v4.1-flash-free".into(),
+                    "opencode/deepseek-v4.1-flash-free".into(),
+                ),
+                ("opencode/big-pickle".into(), "opencode/big-pickle".into()),
+            ],
+        );
+        self.threads = vec![older, current, archived];
         self.thread_id = 2;
-        self.next_thread = 3;
+        self.next_thread = 4;
         self.clock = 2;
     }
 
@@ -1137,6 +1305,9 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn selected_model(&self) -> String {
+        if let Some(Some(id)) = self.choice_native.get(self.model_index) {
+            return id.clone();
+        }
         let endpoint = *self
             .choice_endpoint
             .get(self.model_index)
@@ -1440,6 +1611,10 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn stop_harness(&mut self) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(PromptCmd::Cancel);
+            let _ = tx.send(PromptCmd::Shutdown);
+        }
         self.gen = self.gen.wrapping_add(1);
         self.cmd_tx = None;
         self.events = None;
@@ -1447,16 +1622,6 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.turn_active = false;
         self.pending_prompt = None;
         self.permission = None;
-    }
-
-    fn stop_if_remote(&mut self) {
-        if self.cmd_tx.is_some() && !self.session_machine.is_empty() {
-            self.stop_harness();
-            self.session_machine.clear();
-            if !self.demo {
-                self.harness_status = "Idle".into();
-            }
-        }
     }
 
     fn pump(&self) -> Task<Message> {
@@ -1530,17 +1695,26 @@ The notes file is the source for this update. Read it first, then summarize the 
                 }
                 false
             }
-            AgentEvent::SessionModel {
-                requested,
-                reported,
-            } => {
-                self.session_model_line = if reported.is_empty() {
-                    String::new()
-                } else if !requested.is_empty() && requested != reported {
-                    format!("Harness model: {reported} (asked for {requested})")
-                } else {
-                    format!("Harness model: {reported}")
-                };
+            AgentEvent::NativeModels { models } => {
+                if let Some(id) = self.active_id() {
+                    if !models.is_empty() {
+                        self.native_models.insert(id, models);
+                        self.rebuild_choices();
+                    }
+                }
+                false
+            }
+            AgentEvent::SessionModel { reported, .. } => {
+                if !reported.is_empty() {
+                    if let Some(thread) = self
+                        .threads
+                        .iter_mut()
+                        .find(|thread| thread.id == self.thread_id)
+                    {
+                        thread.reported_model = reported;
+                    }
+                    self.save_threads();
+                }
                 false
             }
             AgentEvent::ReasoningDelta(text) => {
@@ -1961,24 +2135,23 @@ The notes file is the source for this update. Read it first, then summarize the 
 
     fn reopen_row(&self) -> Option<Element<'_, Message>> {
         let (width, _) = self.logical_size();
-        if !wide_columns(width) || (self.left_open && self.right_open) {
+        if !wide_columns(width) || self.left_open {
             return None;
         }
         let space = cosmic::theme::spacing().space_xs;
-        let mut row = widget::Row::new().spacing(space).width(Length::Fill);
-        if !self.left_open {
-            row = row.push(widget::button::standard("Threads").on_press(Message::ToggleLeft));
-        }
-        if !self.right_open {
-            row = row.push(widget::button::standard("Harness").on_press(Message::ToggleRight));
-        }
-        Some(row.into())
+        Some(
+            widget::Row::new()
+                .spacing(space)
+                .width(Length::Fill)
+                .push(widget::button::standard("Threads").on_press(Message::ToggleLeft))
+                .into(),
+        )
     }
 
     fn pane_switcher(&self) -> Element<'_, Message> {
         let space = cosmic::theme::spacing().space_xxs;
         let mut row = widget::Row::new().spacing(space).width(Length::Fill);
-        for (index, label) in [(0u8, "Threads"), (1, "Conversation"), (2, "Harness")] {
+        for (index, label) in [(0u8, "Threads"), (1, "Conversation"), (2, "Agent")] {
             let selected = match (index, self.pane) {
                 (0, Pane::Threads) | (1, Pane::Center) | (2, Pane::Picker) => true,
                 _ => false,
@@ -2014,62 +2187,28 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .on_press(Message::NewThread)
                     .width(Length::Fill),
             );
-        for index in newest_first(
-            &self
-                .threads
-                .iter()
-                .map(|thread| thread.updated)
-                .collect::<Vec<_>>(),
-        ) {
-            let thread = &self.threads[index];
-            let title = widget::text::body(thread.title.clone())
-                .width(Length::Fill)
-                .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-            let harness = if thread.harness.is_empty() {
-                "No harness"
-            } else {
-                thread.harness.as_str()
-            };
-            let model = if thread.model.is_empty() {
-                "no model"
-            } else {
-                thread.model.as_str()
-            };
-            let place = self
-                .config
-                .machines
-                .iter()
-                .find(|machine| machine.id == thread.machine)
-                .map(|machine| machine.label.as_str())
-                .unwrap_or("");
-            let caption_text = if place.is_empty() {
-                format!("{harness} · {model}")
-            } else {
-                format!("{harness} · {model} · {place}")
-            };
-            let caption = widget::text::caption(caption_text)
-                .width(Length::Fill)
-                .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-            let body = widget::Column::new()
-                .spacing(2)
-                .width(Length::Fill)
-                .push(title)
-                .push(caption);
-            let button = widget::button::custom(body)
-                .on_press(Message::OpenThread(thread.id))
-                .width(Length::Fill);
-            let row: Element<_> = if thread.id == self.thread_id {
-                widget::container(button)
-                    .class(cosmic::theme::style::Container::Card)
-                    .width(Length::Fill)
-                    .into()
-            } else {
-                button.into()
-            };
-            list = list.push(row);
+        let visible: Vec<usize> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| thread.archived == self.show_archived)
+            .map(|(index, _)| index)
+            .collect();
+        let updated: Vec<u64> = visible
+            .iter()
+            .map(|index| self.threads[*index].updated)
+            .collect();
+        for index in newest_first(&updated) {
+            list = list.push(self.thread_row(visible[index]));
         }
+        let archived_count = self.threads.iter().filter(|thread| thread.archived).count();
+        let archive_label = if self.show_archived {
+            "Back to threads".to_string()
+        } else if archived_count == 0 {
+            "Archived".to_string()
+        } else {
+            format!("Archived ({archived_count})")
+        };
         widget::Column::new()
             .spacing(space.space_xs)
             .width(Length::Fill)
@@ -2080,98 +2219,305 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .width(Length::Fill),
             )
             .push(pane_scroll(list))
+            .push(
+                widget::button::standard(archive_label)
+                    .on_press(Message::ToggleArchived)
+                    .width(Length::Fill),
+            )
+            .into()
+    }
+
+    fn thread_row(&self, index: usize) -> Element<'_, Message> {
+        let thread = &self.threads[index];
+        let title = widget::text::body(thread.title.clone())
+            .width(Length::Fill)
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        let place = self
+            .config
+            .machines
+            .iter()
+            .find(|machine| machine.id == thread.machine)
+            .map(|machine| machine.label.as_str())
+            .unwrap_or("");
+        let caption_text = thread_caption(&thread.harness, &thread.reported_model, place);
+        let caption = widget::text::caption(caption_text)
+            .width(Length::Fill)
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        let body = widget::Column::new()
+            .spacing(2)
+            .width(Length::Fill)
+            .push(title)
+            .push(caption);
+        let open = widget::button::custom(body)
+            .on_press(Message::OpenThread(thread.id))
+            .width(Length::Fill);
+        let menu = widget::button::text(if self.thread_menu == Some(thread.id) {
+            "Close"
+        } else {
+            "Actions"
+        })
+        .on_press(Message::ThreadMenu(thread.id))
+        .width(Length::Fill);
+        let row = widget::Column::new()
+            .spacing(4)
+            .width(Length::Fill)
+            .push(open)
+            .push(menu);
+        let mut column = widget::Column::new().spacing(4).width(Length::Fill);
+        if thread.id == self.thread_id {
+            column = column.push(
+                widget::container(row)
+                    .class(cosmic::theme::style::Container::Card)
+                    .width(Length::Fill),
+            );
+        } else {
+            column = column.push(row);
+        }
+        if self.thread_menu == Some(thread.id) {
+            column = column.push(self.thread_actions(thread.id, thread.archived));
+        }
+        column.into()
+    }
+
+    fn thread_actions(&self, id: u64, archived: bool) -> Element<'_, Message> {
+        if self.rename_for == Some(id) {
+            return widget::Column::new()
+                .spacing(4)
+                .width(Length::Fill)
+                .push(text_field(
+                    "Thread name",
+                    &self.rename_text,
+                    Message::RenameText,
+                ))
+                .push(
+                    widget::button::suggested("Save name")
+                        .on_press(Message::CommitRename)
+                        .width(Length::Fill),
+                )
+                .into();
+        }
+        if self.delete_confirm == Some(id) {
+            return widget::Column::new()
+                .spacing(4)
+                .width(Length::Fill)
+                .push(wrap_line(
+                    "Delete this thread? It is removed from disk.".into(),
+                ))
+                .push(
+                    widget::button::destructive("Delete")
+                        .on_press(Message::ConfirmDelete)
+                        .width(Length::Fill),
+                )
+                .push(
+                    widget::button::standard("Cancel")
+                        .on_press(Message::CancelDelete)
+                        .width(Length::Fill),
+                )
+                .into();
+        }
+        let archive = if archived {
+            widget::button::standard("Unarchive").on_press(Message::UnarchiveThread(id))
+        } else {
+            widget::button::standard("Archive").on_press(Message::ArchiveThread(id))
+        };
+        widget::Column::new()
+            .spacing(4)
+            .width(Length::Fill)
+            .push(archive.width(Length::Fill))
+            .push(
+                widget::button::standard("Rename")
+                    .on_press(Message::StartRename(id))
+                    .width(Length::Fill),
+            )
+            .push(
+                widget::button::destructive("Delete")
+                    .on_press(Message::AskDelete(id))
+                    .width(Length::Fill),
+            )
             .into()
     }
 
     fn picker_pane(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing().space_s;
+        let mut column = widget::Column::new()
+            .spacing(space)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(self.agent_card())
+            .push(self.agent_status_line());
+        if self.manages_server() {
+            column = column.push(self.server_section());
+        }
+        column.into()
+    }
+
+    fn agent_card(&self) -> Element<'_, Message> {
         let space = cosmic::theme::spacing();
         let (width, _) = self.logical_size();
-        let remote = self
-            .selected_endpoint()
-            .is_some_and(|endpoint| endpoint.launches_over_ssh());
         let mut header = widget::Row::new()
             .spacing(space.space_xxs)
             .align_y(Alignment::Center)
             .width(Length::Fill)
-            .push(widget::text::title4("Harness").width(Length::Fill));
+            .push(widget::text::title4("Agent").width(Length::Fill));
         if wide_columns(width) {
             header = header
                 .push(widget::space::horizontal())
                 .push(widget::button::text("Hide").on_press(Message::ToggleRight));
         }
-        let active = self.harness_index();
-        let mut column = widget::Column::new()
+        let harness = if self.config.harnesses.is_empty() {
+            widget::text::caption("Add a harness to the config file.")
+                .width(Length::Fill)
+                .wrapping(Wrapping::WordOrGlyph)
+                .into()
+        } else {
+            let labels = self
+                .config
+                .harnesses
+                .iter()
+                .map(|harness| harness.label.clone())
+                .collect::<Vec<_>>();
+            dropdown_owned(labels, self.harness_index(), Message::Harness)
+        };
+        let body = widget::Column::new()
             .spacing(space.space_xs)
             .width(Length::Fill)
-            .push(widget::text::caption("Run on"))
-            .push(dropdown_owned(
-                self.machine_labels(),
-                self.machine_index,
-                Message::Machine,
+            .push(header)
+            .push(labeled(
+                "Run on",
+                dropdown_owned(self.machine_labels(), self.machine_index, Message::Machine),
             ))
-            .push(wrap_line(self.run_caption()))
-            .push(header);
-        if self.config.harnesses.is_empty() {
-            column = column.push(widget::text::caption("Add a harness to the config file."));
-        }
-        for (index, harness) in self.config.harnesses.iter().enumerate() {
-            let button = if index == active {
-                widget::button::suggested(harness.label.clone())
-            } else {
-                widget::button::standard(harness.label.clone())
-            };
-            column = column.push(button.on_press(Message::Harness(index)).width(Length::Fill));
-        }
-        column = column
-            .push(widget::text::caption("Model"))
-            .push(dropdown_owned(
-                self.model_labels.clone(),
-                self.model_index,
-                Message::Model,
-            ))
-            .push(wrap_line(self.model_status.clone()));
-        if !self.key_line.is_empty() {
-            column = column.push(wrap_line(self.key_line.clone()));
-        }
-        if !self.usage_line.is_empty() {
-            column = column.push(wrap_line(self.usage_line.clone()));
-        }
-        if !self.session_model_line.is_empty() {
-            column = column.push(wrap_line(self.session_model_line.clone()));
-        }
-        if remote || !self.remote_line.is_empty() {
-            let line = if self.remote_line.is_empty() {
-                "Remote endpoint".to_string()
-            } else {
-                format!("Remote: {}", self.remote_line)
-            };
-            column = column.push(wrap_line(line));
-        }
-        column = column.push(self.server_buttons(remote));
-        let (meter, warn) = self.meter_line();
-        column = column.push(wrap_line(meter));
-        if let Some(warn) = warn {
-            column = column.push(wrap_line(warn));
-        }
-        column = column
-            .push(wrapped_check(
-                self.config.auto_stop_server,
-                "Stop the local server when a run finishes",
-                Message::AutoStop,
-            ))
+            .push(labeled("Harness", harness))
+            .push(labeled(
+                "Model",
+                dropdown_owned(self.model_labels.clone(), self.model_index, Message::Model),
+            ));
+        widget::container(body)
+            .class(cosmic::theme::style::Container::Card)
+            .padding(space.space_s)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn agent_rail(&self) -> Element<'_, Message> {
+        widget::Column::new()
+            .spacing(cosmic::theme::spacing().space_xxs)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
             .push(
-                widget::button::standard(if self.settings_open {
-                    "Hide model settings"
-                } else {
-                    "Model settings"
-                })
-                .on_press(Message::ToggleSettings)
-                .width(Length::Fill),
+                widget::button::text("›")
+                    .on_press(Message::ToggleRight)
+                    .width(Length::Fill),
+            )
+            .into()
+    }
+
+    fn agent_status_line(&self) -> Element<'_, Message> {
+        let (kind, text) = self.agent_presence();
+        widget::Row::new()
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(status_dot(kind))
+            .push(
+                widget::text::caption(text)
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            )
+            .into()
+    }
+
+    fn agent_presence(&self) -> (Presence, String) {
+        let key = if self.selection_is_native() {
+            String::new()
+        } else {
+            self.key_line.clone()
+        };
+        let with_key = |word: String| {
+            if key.is_empty() {
+                word
+            } else {
+                format!("{word} · {key}")
+            }
+        };
+        if !self.run_error.is_empty() {
+            return (Presence::Error, one_status_line(&self.run_error, &key));
+        }
+        let status = self.harness_status.as_str();
+        let connected = self.turn_active || status == "Ready" || status.starts_with("Connected");
+        if connected {
+            return (Presence::Connected, with_key("Connected".into()));
+        }
+        (Presence::Idle, with_key("Idle".into()))
+    }
+
+    fn selection_is_native(&self) -> bool {
+        self.choice_native
+            .get(self.model_index)
+            .and_then(|item| item.as_ref())
+            .is_some()
+    }
+
+    /// The local llama-server, or a remote process Lumen starts over SSH.
+    /// A cloud API and a harness-native model do not get this section.
+    fn manages_server(&self) -> bool {
+        if self.selection_is_native() {
+            return false;
+        }
+        self.selected_endpoint().is_some_and(|endpoint| {
+            endpoint.id == self.config.server.endpoint || endpoint.launches_over_ssh()
+        })
+    }
+
+    fn server_section(&self) -> Element<'_, Message> {
+        let remote = self
+            .selected_endpoint()
+            .is_some_and(|endpoint| endpoint.launches_over_ssh());
+        let title = if remote {
+            "Remote server"
+        } else {
+            "Local server"
+        };
+        let label = if self.settings_open {
+            format!("Hide {title}")
+        } else {
+            title.to_string()
+        };
+        let mut column = widget::Column::new()
+            .spacing(cosmic::theme::spacing().space_xs)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(
+                widget::button::standard(label)
+                    .on_press(Message::ToggleSettings)
+                    .width(Length::Fill),
             );
         if self.settings_open {
-            column = column.push(self.settings_form());
+            let (meter, warn) = self.meter_line();
+            let mut form = widget::Column::new()
+                .spacing(cosmic::theme::spacing().space_xs)
+                .width(Length::Fill)
+                .push(self.server_buttons(remote))
+                .push(wrap_line(meter));
+            if let Some(warn) = warn {
+                form = form.push(wrap_line(warn));
+            }
+            if remote && !self.remote_line.is_empty() {
+                form = form.push(wrap_line(self.remote_line.clone()));
+            }
+            form = form
+                .push(wrapped_check(
+                    self.config.auto_stop_server,
+                    "Stop the local server when a run finishes",
+                    Message::AutoStop,
+                ))
+                .push(self.settings_form());
+            column = column.push(pane_scroll(form));
         }
-        pane_scroll(column)
+        column.into()
     }
 
     fn server_buttons(&self, remote: bool) -> Element<'_, Message> {
@@ -2260,11 +2606,6 @@ The notes file is the source for this update. Read it first, then summarize the 
             .selected_endpoint()
             .map(|endpoint| endpoint.launch)
             .unwrap_or_default();
-        let endpoint_label = self
-            .endpoint_labels
-            .get(self.endpoint_index)
-            .cloned()
-            .unwrap_or_else(|| "Endpoint".into());
         let mut ctx_labels: Vec<String> = launch::CTX_PRESETS
             .iter()
             .map(|(_, label)| (*label).to_string())
@@ -2296,7 +2637,6 @@ The notes file is the source for this update. Read it first, then summarize the 
         let mut column = widget::Column::new()
             .spacing(space)
             .width(Length::Fill)
-            .push(widget::text::caption("Next message"))
             .push(labeled(
                 "Reasoning",
                 dropdown_owned(reasoning, self.reasoning_choice, Message::Reasoning),
@@ -2334,7 +2674,6 @@ The notes file is the source for this update. Read it first, then summarize the 
                 "System prompt override",
                 text_field("optional", &self.system_text, Message::SystemPrompt),
             ))
-            .push(wrap_line(format!("Server launch · {endpoint_label}")))
             .push(labeled(
                 "Context",
                 dropdown_owned(ctx_labels, self.ctx_choice.min(5), Message::Ctx),
@@ -2498,11 +2837,14 @@ The notes file is the source for this update. Read it first, then summarize the 
             title: "New thread".into(),
             harness,
             model: "local".into(),
+            reported_model: String::new(),
             updated: 1,
             exchanges: Vec::new(),
             reasoning: String::new(),
             tools: Vec::new(),
             machine: String::new(),
+            archived: false,
+            renamed: false,
         }];
         self.thread_id = 1;
         self.next_thread = 2;
@@ -2554,9 +2896,14 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
         self.rebuild_choices();
         if let Some(index) = self
-            .model_labels
+            .choice_native
             .iter()
-            .position(|label| label == model || label.ends_with(&format!(" / {model}")))
+            .position(|item| item.as_deref() == Some(model))
+            .or_else(|| {
+                self.model_labels
+                    .iter()
+                    .position(|label| label == model || label.ends_with(&format!(" / {model}")))
+            })
         {
             self.model_index = index;
             if let Some(&endpoint) = self.choice_endpoint.get(index) {
@@ -2573,11 +2920,7 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn new_thread(&mut self) {
-        if self.turn_active {
-            self.set_banner("Stop the current turn before starting another thread.");
-            return;
-        }
-        self.stop_if_remote();
+        self.stop_live_harness();
         self.store_active(false);
         self.clock += 1;
         let id = self.next_thread;
@@ -2593,11 +2936,14 @@ The notes file is the source for this update. Read it first, then summarize the 
             title: "New thread".into(),
             harness,
             model,
+            reported_model: String::new(),
             updated: self.clock,
             exchanges: Vec::new(),
             reasoning: String::new(),
             tools: Vec::new(),
             machine,
+            archived: false,
+            renamed: false,
         });
         self.exchanges.clear();
         self.reasoning.clear();
@@ -2609,14 +2955,14 @@ The notes file is the source for this update. Read it first, then summarize the 
 
     fn open_thread(&mut self, id: u64) {
         if id == self.thread_id {
+            self.thread_menu = None;
             return;
         }
-        if self.turn_active {
-            self.set_banner("Stop the current turn before switching threads.");
-            return;
-        }
-        self.stop_if_remote();
+        self.stop_live_harness();
         self.store_active(false);
+        self.thread_menu = None;
+        self.delete_confirm = None;
+        self.rename_for = None;
         self.open_thread_into_view(id);
         self.save_threads();
     }
@@ -2648,7 +2994,9 @@ The notes file is the source for this update. Read it first, then summarize the 
                 thread.model = model;
             }
             thread.machine = machine;
-            thread.title = title;
+            if !thread.renamed {
+                thread.title = title;
+            }
             thread.exchanges = exchanges;
             thread.reasoning = reasoning;
             thread.tools = tools;
@@ -2661,6 +3009,163 @@ The notes file is the source for this update. Read it first, then summarize the 
     fn touch_thread_meta(&mut self) {
         self.store_active(false);
         self.save_threads();
+    }
+
+    fn stop_live_harness(&mut self) {
+        if self.cmd_tx.is_some() || self.turn_active {
+            self.stop_harness();
+            self.session_machine.clear();
+            self.turn_active = false;
+            if !self.demo {
+                self.harness_status = "Idle".into();
+            }
+        }
+    }
+
+    fn archive_thread(&mut self, id: u64) {
+        if id == self.thread_id {
+            self.stop_live_harness();
+            self.store_active(false);
+        }
+        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) {
+            thread.archived = true;
+        }
+        self.thread_menu = None;
+        self.delete_confirm = None;
+        self.rename_for = None;
+        if self.thread_id == id {
+            self.open_another_open_thread();
+        }
+        self.save_threads();
+    }
+
+    fn unarchive_thread(&mut self, id: u64) {
+        self.clock += 1;
+        let updated = self.clock;
+        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) {
+            thread.archived = false;
+            thread.updated = updated;
+        }
+        self.thread_menu = None;
+        self.save_threads();
+    }
+
+    fn delete_thread(&mut self, id: u64) {
+        let current = id == self.thread_id;
+        if current {
+            self.stop_live_harness();
+        }
+        self.threads.retain(|thread| thread.id != id);
+        self.thread_menu = None;
+        self.delete_confirm = None;
+        self.rename_for = None;
+        if current || self.threads.iter().all(|thread| thread.archived) {
+            self.open_another_open_thread();
+        }
+        self.save_threads();
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(id) = self.rename_for.take() else {
+            return;
+        };
+        let title = self.rename_text.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) {
+            thread.title = title;
+            thread.renamed = true;
+        }
+        self.thread_menu = None;
+        self.save_threads();
+    }
+
+    fn open_another_open_thread(&mut self) {
+        let next = self
+            .threads
+            .iter()
+            .filter(|thread| !thread.archived)
+            .max_by_key(|thread| (thread.updated, thread.id))
+            .map(|thread| thread.id);
+        if let Some(id) = next {
+            self.open_thread_into_view(id);
+        } else {
+            self.clock += 1;
+            let id = self.next_thread;
+            self.next_thread += 1;
+            let harness = self
+                .active_harness()
+                .map(|item| item.label.clone())
+                .unwrap_or_default();
+            self.threads.push(Thread {
+                id,
+                title: "New thread".into(),
+                harness,
+                model: self.selected_model(),
+                reported_model: String::new(),
+                updated: self.clock,
+                exchanges: Vec::new(),
+                reasoning: String::new(),
+                tools: Vec::new(),
+                machine: self.machine_id(),
+                archived: false,
+                renamed: false,
+            });
+            self.exchanges.clear();
+            self.reasoning.clear();
+            self.tools.clear();
+            self.live_reply.clear();
+            self.thread_id = id;
+            self.show_archived = false;
+        }
+    }
+
+    fn refresh_native_models(&self) -> Task<Message> {
+        if self.demo {
+            return cosmic::task::none();
+        }
+        let Some(harness) = self.active_harness() else {
+            return cosmic::task::none();
+        };
+        if !harness.accepts_native() {
+            return cosmic::task::none();
+        }
+        if self
+            .native_models
+            .get(&harness.id)
+            .is_some_and(|models| !models.is_empty())
+        {
+            return cosmic::task::none();
+        }
+        let Some(binary) = harness.command.first().cloned() else {
+            return cosmic::task::none();
+        };
+        let name = std::path::Path::new(&binary)
+            .file_name()
+            .and_then(|item| item.to_str())
+            .unwrap_or("");
+        if name != "opencode" {
+            return cosmic::task::none();
+        }
+        let id = harness.id.clone();
+        cosmic::task::future(async move {
+            let listed = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::process::Command::new(binary).arg("models").output(),
+            )
+            .await;
+            let models = match listed {
+                Ok(Ok(output)) if output.status.success() => {
+                    crate::models::parse_opencode_models(&String::from_utf8_lossy(&output.stdout))
+                        .into_iter()
+                        .map(|model| (model.id, model.name))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            Message::NativeListed { id, models }
+        })
     }
 
     fn remember_thread(&mut self, bump: bool) {
@@ -2689,6 +3194,21 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
     }
 
+    fn push_choice(
+        &mut self,
+        label: String,
+        endpoint: usize,
+        model: usize,
+        native: Option<String>,
+        header: bool,
+    ) {
+        self.model_labels.push(label);
+        self.choice_endpoint.push(endpoint);
+        self.choice_model.push(model);
+        self.choice_native.push(native);
+        self.choice_header.push(header);
+    }
+
     fn rebuild_choices(&mut self) {
         let previous = if self.choice_model.is_empty() {
             self.model_labels
@@ -2702,46 +3222,133 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.model_labels.clear();
         self.choice_endpoint.clear();
         self.choice_model.clear();
+        self.choice_native.clear();
+        self.choice_header.clear();
+        let mode = self
+            .active_harness()
+            .map(|harness| harness.model_mode())
+            .unwrap_or(config::ModelMode::Endpoints);
         let mut matched = false;
-        for (endpoint_index, models) in self.models_by_endpoint.iter().enumerate() {
-            if !self.endpoint_offered(endpoint_index) {
-                continue;
-            }
-            let label = self
-                .endpoint_labels
-                .get(endpoint_index)
-                .map(|item| item.as_str())
-                .unwrap_or("Endpoint");
-            for (model_index, model) in models.iter().enumerate() {
-                if !matched && previous_endpoint == endpoint_index && model == &previous {
-                    self.model_index = self.model_labels.len();
-                    matched = true;
+        if matches!(mode, config::ModelMode::Endpoints | config::ModelMode::Both) {
+            let listed = self.models_by_endpoint.clone();
+            let labels = self.endpoint_labels.clone();
+            let mut any = false;
+            for (endpoint_index, models) in listed.iter().enumerate() {
+                if !self.endpoint_offered(endpoint_index) {
+                    continue;
                 }
-                self.model_labels.push(format!("{label} / {model}"));
-                self.choice_endpoint.push(endpoint_index);
-                self.choice_model.push(model_index);
+                if !any {
+                    self.push_choice("Lumen endpoints".into(), 0, 0, None, true);
+                    any = true;
+                }
+                let label = labels
+                    .get(endpoint_index)
+                    .map(|item| item.as_str())
+                    .unwrap_or("Endpoint");
+                for (model_index, model) in models.iter().enumerate() {
+                    if !matched && previous_endpoint == endpoint_index && model == &previous {
+                        self.model_index = self.model_labels.len();
+                        matched = true;
+                    }
+                    self.push_choice(
+                        format!("{label} / {model}"),
+                        endpoint_index,
+                        model_index,
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+        if matches!(mode, config::ModelMode::Native | config::ModelMode::Both) {
+            let harness_id = self.active_id().unwrap_or_default();
+            let harness_label = self
+                .active_harness()
+                .map(|harness| harness.label.clone())
+                .unwrap_or_else(|| "Harness".into());
+            let native = self
+                .native_models
+                .get(&harness_id)
+                .cloned()
+                .unwrap_or_default();
+            if !native.is_empty() {
+                self.push_choice(format!("{harness_label} models"), 0, 0, None, true);
+                for (id, name) in native {
+                    if !matched && (id == previous || name == previous) {
+                        self.model_index = self.model_labels.len();
+                        matched = true;
+                    }
+                    let label = if name.is_empty() || name == id {
+                        id.clone()
+                    } else {
+                        format!("{name} ({id})")
+                    };
+                    self.push_choice(label, 0, 0, Some(id), false);
+                }
             }
         }
         if self.model_labels.is_empty() {
-            self.model_labels.push("local".into());
-            self.choice_endpoint.push(0);
-            self.choice_model.push(0);
+            self.push_choice("local".into(), 0, 0, None, false);
         }
         if !matched {
-            self.model_index = 0;
+            self.model_index = self
+                .choice_header
+                .iter()
+                .position(|header| !header)
+                .unwrap_or(0);
         }
-        if self.model_index >= self.model_labels.len() {
-            self.model_index = 0;
+        if self.model_index >= self.model_labels.len()
+            || self
+                .choice_header
+                .get(self.model_index)
+                .copied()
+                .unwrap_or(false)
+        {
+            self.model_index = self
+                .choice_header
+                .iter()
+                .position(|header| !header)
+                .unwrap_or(0);
         }
-        if let Some(&endpoint) = self.choice_endpoint.get(self.model_index) {
-            self.endpoint_index = endpoint;
+        let native = self
+            .choice_native
+            .get(self.model_index)
+            .and_then(|item| item.as_ref())
+            .is_some();
+        if !native {
+            if let Some(&endpoint) = self.choice_endpoint.get(self.model_index) {
+                if !self
+                    .choice_header
+                    .get(self.model_index)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    self.endpoint_index = endpoint;
+                }
+            }
         }
         self.note_model_status();
     }
 
+    fn clear_reported(&mut self) {
+        if let Some(thread) = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == self.thread_id)
+        {
+            thread.reported_model.clear();
+        }
+    }
+
     fn note_model_status(&mut self) {
-        if let Some(label) = self.model_labels.get(self.model_index) {
-            self.model_status = label.clone();
+        if self
+            .choice_native
+            .get(self.model_index)
+            .and_then(|item| item.as_ref())
+            .is_some()
+        {
+            self.key_line.clear();
+            return;
         }
         self.key_line = self
             .selected_endpoint()
@@ -2782,7 +3389,6 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
         if let Some(err) = selected_error {
             self.models_failed = true;
-            self.model_status = "Models unavailable".into();
             if !self.models_dismissed {
                 self.models_error = err;
                 self.models_error_expanded = false;
@@ -3387,6 +3993,61 @@ fn dropdown_owned<'a>(
         .into()
 }
 
+#[derive(Clone, Copy)]
+enum Presence {
+    Connected,
+    Idle,
+    Error,
+}
+
+fn one_status_line(error: &str, key: &str) -> String {
+    let error = error.lines().next().unwrap_or(error).trim();
+    if key.is_empty() {
+        error.to_string()
+    } else {
+        format!("{error} · {key}")
+    }
+}
+
+fn status_dot<'a>(kind: Presence) -> Element<'a, Message> {
+    widget::container(widget::Space::new().width(8).height(8))
+        .width(Length::Fixed(8.0))
+        .height(Length::Fixed(8.0))
+        .class(cosmic::theme::style::Container::custom(move |theme| {
+            let palette = theme.cosmic();
+            let color = match kind {
+                Presence::Connected => palette.success_color(),
+                Presence::Idle => palette.palette.neutral_5,
+                Presence::Error => palette.destructive_color(),
+            };
+            cosmic::widget::container::Style {
+                background: Some(cosmic::iced::Background::Color(color.into())),
+                border: cosmic::iced::Border {
+                    radius: 4.0.into(),
+                    ..cosmic::iced::Border::default()
+                },
+                ..cosmic::widget::container::Style::default()
+            }
+        }))
+        .into()
+}
+
+/// The row under a thread title. The model is included only after the harness
+/// reports one. The selection in the Agent card is not copied here.
+fn thread_caption(harness: &str, reported: &str, place: &str) -> String {
+    let harness = if harness.is_empty() {
+        "No harness"
+    } else {
+        harness
+    };
+    match (reported.is_empty(), place.is_empty()) {
+        (true, true) => harness.to_string(),
+        (true, false) => format!("{harness} · {place}"),
+        (false, true) => format!("{harness} · {reported}"),
+        (false, false) => format!("{harness} · {reported} · {place}"),
+    }
+}
+
 fn one_line(text: String) -> Element<'static, Message> {
     widget::text::caption(text).wrapping(Wrapping::None).into()
 }
@@ -3679,8 +4340,19 @@ fn code_block<'a>(code: String) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::{
-        newest_first, panel_caps, should_retry_models, thread_title, wide_columns, Exchange,
+        newest_first, panel_caps, should_retry_models, thread_caption, thread_title, wide_columns,
+        Exchange,
     };
+
+    #[test]
+    fn thread_label_shows_only_a_reported_model() {
+        assert_eq!(thread_caption("OpenCode", "", ""), "OpenCode");
+        assert_eq!(
+            thread_caption("OpenCode", "opencode/big-pickle", ""),
+            "OpenCode · opencode/big-pickle"
+        );
+        assert!(!thread_caption("OpenCode", "", "GPU box").contains("grok-4"));
+    }
 
     #[test]
     fn three_columns_at_1280_and_one_pane_when_narrow() {

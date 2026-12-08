@@ -248,13 +248,16 @@ Use `env_key` for the variable name. Do not paste a key into that file if
 you keep it in a shared dotfiles repo. If Grok asks Lumen to authenticate,
 sign in with the `grok` command. Lumen has no key field and will not store one.
 
-The model chosen in the window is sent with `session/set_model` when the
-session starts, and again before the next prompt if the selection changes.
-The line under the model dropdown shows the id the harness reports for the
-session. That does not restart the process. To also pass the id on the
-command line, set `model_arg` (for example `--model {model}`). `{endpoint}`
-and `{base_url}` are the other placeholders. A trailing `stdio` argument
-stays last.
+The model chosen in the window is sent when the session starts, and again
+before the next prompt if the selection changes. A harness that advertises a
+model config option receives `session/set_config_option`. Others receive
+`session/set_model`. The id is sent even when it is not in the advertised
+catalog. The thread row shows the id the harness reports back. It stays blank
+until that report, and it is not the name selected in the window. To also
+pass the id on the command line, set `model_arg` (for example `--model {model}`).
+`{endpoint}` and `{base_url}` are the other placeholders. A trailing `stdio`
+argument stays last. `opencode acp` does not accept a model flag; the config
+option is the path that works, and an id outside its options is rejected.
 
 A harness can receive its own environment. The table name is the harness id:
 
@@ -278,6 +281,20 @@ not set `GROK_HOME`, so the CLI uses the sign-in from `grok login` and its
 default home. Lumen does not read or copy the tokens that command stores.
 The **Grok Build** entry is the one to point at a local model, with its own
 `GROK_HOME` when you want that config kept separate.
+
+### Models
+
+Each harness has a `models` field:
+
+- `endpoints` uses Lumen's OpenAI-compatible servers, the same way as before
+- `native` uses only the models that harness reports
+- `both` shows the two groups, **Lumen endpoints** and **Harness models**
+
+The thread remembers the model you picked, and sends that id on the next turn. The row under the title shows only the id the harness reports. A running ACP agent lists models from `session/new`: a `configOptions` entry whose category is `model`, or the older `models.availableModels` list. Lumen switches a config option with `session/set_config_option`, and uses `session/set_model` when that is what the agent advertised. OpenCode's option takes a string value. `opencode acp` has no `--model` flag, so a model that is not one of its options cannot be forced from the command line. Before a session exists, OpenCode can also be listed with `opencode models`.
+
+### Threads
+
+Each row has **Actions**: **Archive** hides it and keeps it in the thread file, **Delete** asks first and then removes it from that file, and **Rename** keeps the name you type. **Archived** at the bottom of the column lists hidden threads and can put one back. Leaving a thread that has a harness running, including by archiving it, stops that process. A remote session is cancelled and the SSH process is stopped.
 
 ### OpenCode
 
@@ -309,6 +326,9 @@ binary, so `cursor-agent acp` works too. Sign in with `agent login` first.
 Lumen does not pass an API key and does not read the CLI's stored
 credentials. The protocol is documented at
 [cursor.com/docs/cli/acp](https://cursor.com/docs/cli/acp).
+Cursor's model list arrives on `session/new` (`configOptions` and
+`models.availableModels`). Lumen does not call a private model method.
+The list is empty until a session starts.
 
 ### Grok Bot
 
@@ -385,27 +405,31 @@ adds `VRAM over 95%`.
 Three columns:
 
 - **Threads** (left) — **New thread**, then conversations newest first. Each
-  row shows the harness and the model. Click a row to switch. A turn in
-  progress has to finish or be stopped before the list changes. Threads are
-  remembered in `threads.json` next to the session files. `--demo` does not
-  write that file.
+  row shows the harness and, once a session has reported it, the model that
+  harness is using. Click a row to switch. Leaving a running thread stops
+  its harness. Threads are remembered in `threads.json` next to the session
+  files. `--demo` does not write that file.
 - **Conversation** (center) — the transcript, the reasoning panel, the tool
   log, and the message box. Replies are rendered as Markdown. Fenced code
   uses a monospace font.
-- **Harness** (right) — **Run on** (this machine or a configured machine),
-  then the harness, then the model grouped by endpoint, then server
-  start/stop, VRAM, tokens/sec, and model settings.
+- **Agent** (right) — one card with **Run on**, **Harness**, and **Model**.
+  The model menu is grouped into **Lumen endpoints** and the harness's own
+  models. A status line under the card shows a dot for connected, idle, or
+  error, and **Key found** or **Key missing** when the endpoint names a key.
+  **Local server** (or **Remote server**) opens only for a model Lumen
+  launches. It holds start and stop, VRAM, tokens/sec, the auto-stop
+  checkbox, and the context fields. **Hide** collapses the card to a thin rail.
 
 The default window is 1280×800 logical pixels, which fits a 1440p display at
 100% scale and shows all three columns. Resize freely; the layout uses the
 desktop theme's spacing rather than a fixed font size, including on a
 2560×1600 panel. Override the initial size with `lumen --geometry 1440x900`.
 
-At 1280px and wider, **Hide** on a side column closes it and a button in the
-conversation opens it again. Below 1100px (a narrow laptop, down to about
-480px) the columns collapse to one pane. **Threads**, **Conversation**, and
-**Harness** across the top switch panes, so the picker and the thread list
-stay reachable. Notices stay on one line until hovered or expanded. Short
+At 1280px and wider, **Hide** on Threads closes that column, and **Hide** on
+the Agent card leaves a thin rail that opens it again. Below 1100px (a narrow
+laptop, down to about 480px) the columns collapse to one pane. **Threads**,
+**Conversation**, and **Agent** across the top switch panes, so the card and
+the thread list stay reachable. Notices stay on one line until hovered or expanded. Short
 windows shrink the reasoning and tool panels so the message box stays on
 screen; a tall tile gives the extra height to the conversation.
 
