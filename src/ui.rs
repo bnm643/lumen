@@ -112,6 +112,9 @@ struct Exchange {
     /// Set when a turn ends with no assistant text and no tool result.
     #[serde(default)]
     notice: String,
+    /// `user` or `remote`. Empty is a prompt typed in the window.
+    #[serde(default)]
+    origin: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -155,6 +158,21 @@ struct Thread {
     /// A renamed title is kept when the conversation grows.
     #[serde(default)]
     renamed: bool,
+    /// `user` for a thread opened in the window, `remote` for the control socket.
+    #[serde(default = "origin_user")]
+    origin: String,
+    /// Prompts accepted while this thread is in a turn.
+    #[serde(skip)]
+    queue: Vec<String>,
+    /// Transcript events for `tail`, newest cursor last.
+    #[serde(skip)]
+    log: Vec<serde_json::Value>,
+    #[serde(skip)]
+    log_at: u64,
+}
+
+fn origin_user() -> String {
+    "user".into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,6 +205,7 @@ struct Parked {
     run_failed: bool,
     pending_user: Option<String>,
     pending_harness: String,
+    pending_origin: String,
     pending_prompt: Option<String>,
     stderr_tail: String,
     live_reply: String,
@@ -336,6 +355,11 @@ struct App {
     empty_reply: bool,
     recent_folders: Vec<String>,
     last_folder: String,
+    pending_origin: String,
+    control_rx: Option<Arc<Mutex<mpsc::UnboundedReceiver<crate::control::Job>>>>,
+    /// Held so the socket is removed when the window exits.
+    #[allow(dead_code)]
+    control_guard: Option<crate::control::Guard>,
 }
 
 #[derive(Clone, Debug)]
@@ -430,6 +454,13 @@ enum Message {
         started: bool,
         result: Result<(), String>,
     },
+    BootControl,
+    Control(crate::control::Job),
+    ControlChecked {
+        job: crate::control::Job,
+        result: Result<(), String>,
+    },
+    ControlClosed,
 }
 
 fn blank_parked() -> Parked {
@@ -444,6 +475,7 @@ fn blank_parked() -> Parked {
         run_failed: false,
         pending_user: None,
         pending_harness: String::new(),
+        pending_origin: String::new(),
         pending_prompt: None,
         stderr_tail: String::new(),
         live_reply: String::new(),
@@ -616,6 +648,9 @@ impl Application for App {
             empty_reply: false,
             recent_folders: Vec::new(),
             last_folder: String::new(),
+            pending_origin: String::new(),
+            control_rx: None,
+            control_guard: None,
         };
         if !app.demo {
             let (last, recent) = config::read_folders(&app.config_dir);
@@ -659,7 +694,12 @@ impl Application for App {
         } else {
             app.refresh_models()
         };
-        (app, cosmic::task::batch(vec![title, models]))
+        let control = if flags.demo || !app.config.control_socket {
+            cosmic::task::none()
+        } else {
+            cosmic::task::future(async { Message::BootControl })
+        };
+        (app, cosmic::task::batch(vec![title, models, control]))
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
@@ -709,7 +749,10 @@ impl Application for App {
                 self.input = text;
                 cosmic::task::none()
             }
-            Message::Send => self.send(),
+            Message::Send => {
+                self.pending_origin = "user".into();
+                self.send()
+            }
             Message::Cancel => {
                 if let Some(tx) = &self.cmd_tx {
                     let _ = tx.send(PromptCmd::Cancel);
@@ -1182,10 +1225,19 @@ impl Application for App {
                 }
                 cosmic::task::none()
             }
+            Message::BootControl => self.boot_control(),
+            Message::Control(job) => self.on_control(job),
+            Message::ControlChecked { job, result } => self.on_control_checked(job, result),
+            Message::ControlClosed => {
+                self.control_rx = None;
+                cosmic::task::none()
+            }
             Message::Agent { id, gen, event } => {
                 let focused = id == self.thread_id;
                 let mut restart = false;
+                let mut handled = false;
                 if focused && gen == self.gen {
+                    handled = true;
                     restart = event.is_some();
                     match event {
                         Some(event) => {
@@ -1201,6 +1253,7 @@ impl Application for App {
                 } else if !focused {
                     let matches = self.parked.get(&id).is_some_and(|parked| parked.gen == gen);
                     if matches {
+                        handled = true;
                         restart = event.is_some();
                         let stop = match event {
                             Some(event) => self.apply_parked(id, event),
@@ -1225,7 +1278,15 @@ impl Application for App {
                 } else {
                     cosmic::task::none()
                 };
-                cosmic::task::batch(vec![stop, next])
+                let follow = if handled && focused {
+                    self.drain_focus_queue()
+                } else if handled {
+                    self.drain_parked_queue(id);
+                    cosmic::task::none()
+                } else {
+                    cosmic::task::none()
+                };
+                cosmic::task::batch(vec![stop, next, follow])
             }
         }
     }
@@ -1308,6 +1369,7 @@ fn ready() -> bool {
             stderr_open: false,
             usage: String::new(),
             notice: String::new(),
+            origin: String::new(),
         });
         self.reasoning = "\
 The notes file is the source for this update. Read it first, then summarize the open item. Do not invent owners or dates."
@@ -1350,6 +1412,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 stderr_open: false,
                 usage: String::new(),
                 notice: String::new(),
+                origin: String::new(),
             }],
             reasoning: String::new(),
             tools: Vec::new(),
@@ -1357,6 +1420,10 @@ The notes file is the source for this update. Read it first, then summarize the 
             folder: "/home/user/notes/projects/weekly-status/open-items".into(),
             archived: false,
             renamed: true,
+            origin: "user".into(),
+            queue: Vec::new(),
+            log: Vec::new(),
+            log_at: 0,
         };
         let current = Thread {
             id: 2,
@@ -1372,6 +1439,10 @@ The notes file is the source for this update. Read it first, then summarize the 
             folder: "/home/user/work/projects/notes/weekly-status/drafts".into(),
             archived: false,
             renamed: true,
+            origin: "user".into(),
+            queue: Vec::new(),
+            log: Vec::new(),
+            log_at: 0,
         };
         let archived = Thread {
             id: 3,
@@ -1389,6 +1460,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 stderr_open: false,
                 usage: String::new(),
                 notice: String::new(),
+                origin: String::new(),
             }],
             reasoning: String::new(),
             tools: Vec::new(),
@@ -1396,6 +1468,10 @@ The notes file is the source for this update. Read it first, then summarize the 
             folder: "/home/user/work".into(),
             archived: true,
             renamed: true,
+            origin: "user".into(),
+            queue: Vec::new(),
+            log: Vec::new(),
+            log_at: 0,
         };
         self.native_models.insert(
             "opencode".into(),
@@ -1423,6 +1499,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 stderr_open: true,
                 usage: "80 in, 12 out".into(),
                 notice: String::new(),
+                origin: "remote".into(),
             }],
             reasoning: String::new(),
             tools: Vec::new(),
@@ -1430,6 +1507,10 @@ The notes file is the source for this update. Read it first, then summarize the 
             folder: "/home/user/work/remote/disk/reports/free-space".into(),
             archived: false,
             renamed: true,
+            origin: "remote".into(),
+            queue: Vec::new(),
+            log: Vec::new(),
+            log_at: 0,
         };
         self.threads = vec![older, current, remote, archived];
         self.thread_id = 2;
@@ -1703,6 +1784,23 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.live_reply.clear();
         self.reasoning.clear();
         self.pending_user = Some(text.clone());
+        if self.pending_origin.is_empty() {
+            self.pending_origin = "user".into();
+        }
+        let origin = if self.pending_origin == "remote" {
+            "remote"
+        } else {
+            "user"
+        };
+        self.push_log(
+            self.thread_id,
+            serde_json::json!({
+                "kind": "message",
+                "role": "user",
+                "origin": origin,
+                "text": text,
+            }),
+        );
         self.pending_harness = self
             .active_harness()
             .map(|harness| harness.label.clone())
@@ -2001,6 +2099,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             run_failed: self.run_failed,
             pending_user: self.pending_user.take(),
             pending_harness: std::mem::take(&mut self.pending_harness),
+            pending_origin: std::mem::take(&mut self.pending_origin),
             pending_prompt: self.pending_prompt.take(),
             stderr_tail: self.stderr_tail.clone(),
             live_reply: std::mem::take(&mut self.live_reply),
@@ -2035,6 +2134,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             self.starter = None;
             self.turn_active = false;
             self.pending_user = None;
+            self.pending_origin.clear();
             self.pending_prompt = None;
             self.permission = None;
             self.live_reply.clear();
@@ -2060,6 +2160,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.run_failed = parked.run_failed;
         self.pending_user = parked.pending_user;
         self.pending_harness = parked.pending_harness;
+        self.pending_origin = parked.pending_origin;
         self.pending_prompt = parked.pending_prompt;
         self.stderr_tail = parked.stderr_tail;
         self.live_reply = parked.live_reply;
@@ -2076,6 +2177,10 @@ The notes file is the source for this update. Read it first, then summarize the 
 
     /// Returns true when that session's pump should stop.
     fn apply_parked(&mut self, id: u64, event: AgentEvent) -> bool {
+        if !self.parked.contains_key(&id) {
+            return true;
+        }
+        self.note_agent(id, &event);
         let Some(parked) = self.parked.get_mut(&id) else {
             return true;
         };
@@ -2149,6 +2254,11 @@ The notes file is the source for this update. Read it first, then summarize the 
                         stderr_open: false,
                         usage: parked.usage_line.clone(),
                         notice,
+                        origin: if parked.pending_origin == "remote" {
+                            "remote".into()
+                        } else {
+                            "user".into()
+                        },
                     });
                 }
                 false
@@ -2210,6 +2320,712 @@ The notes file is the source for this update. Read it first, then summarize the 
         stop
     }
 
+    fn boot_control(&mut self) -> Task<Message> {
+        if self.demo || !self.config.control_socket || self.control_rx.is_some() {
+            return cosmic::task::none();
+        }
+        let path = match crate::control::socket_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.set_banner(error);
+                return cosmic::task::none();
+            }
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        match crate::control::listen(path, tx) {
+            Ok(guard) => {
+                self.control_guard = Some(guard);
+                self.control_rx = Some(Arc::new(Mutex::new(rx)));
+                self.pump_control()
+            }
+            Err(error) => {
+                self.set_banner(error);
+                cosmic::task::none()
+            }
+        }
+    }
+
+    fn pump_control(&self) -> Task<Message> {
+        let Some(rx) = self.control_rx.clone() else {
+            return cosmic::task::none();
+        };
+        cosmic::task::future(async move {
+            let job = {
+                let mut rx = rx.lock().await;
+                rx.recv().await
+            };
+            match job {
+                Some(job) => Message::Control(job),
+                None => Message::ControlClosed,
+            }
+        })
+    }
+
+    fn on_control(&mut self, job: crate::control::Job) -> Task<Message> {
+        match self.control_remote_host(&job.request) {
+            Err(error) => {
+                job.reply.send(crate::control::failure(error));
+                self.pump_control()
+            }
+            Ok(Some(host)) => {
+                let path = job.request.folder.clone();
+                cosmic::task::batch(vec![
+                    self.pump_control(),
+                    cosmic::task::future(async move {
+                        let result = crate::launch::ssh_dir_exists(&host, &path).await;
+                        Message::ControlChecked { job, result }
+                    }),
+                ])
+            }
+            Ok(None) => {
+                let (value, task) = self.control_apply(&job.request);
+                job.reply.send(value);
+                cosmic::task::batch(vec![self.pump_control(), task])
+            }
+        }
+    }
+
+    fn on_control_checked(
+        &mut self,
+        job: crate::control::Job,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        let (value, task) = match result {
+            Err(error) => (crate::control::failure(error), cosmic::task::none()),
+            Ok(()) => self.control_new(&job.request, true),
+        };
+        job.reply.send(value);
+        cosmic::task::batch(vec![self.pump_control(), task])
+    }
+
+    /// `Some` when `new` must check a remote directory. `Err` is a final answer.
+    fn control_remote_host(
+        &self,
+        request: &crate::control::Request,
+    ) -> Result<Option<String>, String> {
+        if request.cmd != "new" || request.machine == "local" {
+            return Ok(None);
+        }
+        let Some(machine) = self
+            .config
+            .machines
+            .iter()
+            .find(|machine| machine.id == request.machine || machine.label == request.machine)
+        else {
+            return Err("unknown machine".into());
+        };
+        if machine.ssh.is_empty() {
+            return Err("machine has no ssh host".into());
+        }
+        Ok(Some(machine.ssh.clone()))
+    }
+
+    fn control_apply(
+        &mut self,
+        request: &crate::control::Request,
+    ) -> (serde_json::Value, Task<Message>) {
+        match request.cmd.as_str() {
+            "list" => (self.control_list(), cosmic::task::none()),
+            "status" => (self.control_status(request.thread), cosmic::task::none()),
+            "tail" => (
+                self.control_tail(request.thread.unwrap_or(0), request.since),
+                cosmic::task::none(),
+            ),
+            "new" => self.control_new(request, false),
+            "send" => self.control_send(request.thread.unwrap_or(0), request.prompt.trim()),
+            "stop" => (
+                self.control_stop(request.thread.unwrap_or(0)),
+                cosmic::task::none(),
+            ),
+            "close" => (
+                self.control_close(request.thread.unwrap_or(0)),
+                cosmic::task::none(),
+            ),
+            other => (
+                crate::control::failure(format!("unknown command {other}")),
+                cosmic::task::none(),
+            ),
+        }
+    }
+
+    fn control_list(&self) -> serde_json::Value {
+        let threads: Vec<serde_json::Value> = self
+            .threads
+            .iter()
+            .map(|thread| self.thread_snapshot(thread.id))
+            .collect();
+        crate::control::success(serde_json::json!({ "threads": threads }))
+    }
+
+    fn control_status(&self, thread: Option<u64>) -> serde_json::Value {
+        match thread {
+            None => crate::control::success(serde_json::json!({
+                "running": true,
+                "threads": self.threads.len(),
+            })),
+            Some(id) if self.threads.iter().any(|thread| thread.id == id) => {
+                crate::control::success(serde_json::json!({ "thread": self.thread_snapshot(id) }))
+            }
+            Some(_) => crate::control::failure("unknown thread"),
+        }
+    }
+
+    fn control_tail(&self, id: u64, since: u64) -> serde_json::Value {
+        let Some(thread) = self.threads.iter().find(|thread| thread.id == id) else {
+            return crate::control::failure("unknown thread");
+        };
+        let events: Vec<serde_json::Value> = thread
+            .log
+            .iter()
+            .filter(|event| {
+                event
+                    .get("cursor")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0)
+                    > since
+            })
+            .cloned()
+            .collect();
+        crate::control::success(serde_json::json!({
+            "thread": id,
+            "cursor": thread.log_at,
+            "events": events,
+        }))
+    }
+
+    fn thread_snapshot(&self, id: u64) -> serde_json::Value {
+        let thread = self.threads.iter().find(|thread| thread.id == id);
+        let status = if id == self.thread_id {
+            status_word(self.focus_status().0)
+        } else if let Some(parked) = self.parked.get(&id) {
+            status_word(Self::parked_status(parked).0)
+        } else {
+            "idle"
+        };
+        let machine = thread
+            .map(|thread| {
+                if thread.machine.is_empty() {
+                    "local".into()
+                } else {
+                    thread.machine.clone()
+                }
+            })
+            .unwrap_or_default();
+        let origin = thread
+            .map(|thread| {
+                if thread.origin.is_empty() {
+                    "user".into()
+                } else {
+                    thread.origin.clone()
+                }
+            })
+            .unwrap_or_else(|| "user".into());
+        serde_json::json!({
+            "id": id,
+            "title": thread.map(|thread| thread.title.clone()).unwrap_or_default(),
+            "harness": thread.map(|thread| thread.harness.clone()).unwrap_or_default(),
+            "machine": machine,
+            "folder": thread.map(|thread| thread.folder.clone()).unwrap_or_default(),
+            "status": status,
+            "origin": origin,
+        })
+    }
+
+    fn control_new(
+        &mut self,
+        request: &crate::control::Request,
+        checked: bool,
+    ) -> (serde_json::Value, Task<Message>) {
+        let Some(harness) = self
+            .config
+            .harnesses
+            .iter()
+            .find(|item| item.label == request.harness || item.id == request.harness)
+            .map(|item| item.label.clone())
+        else {
+            return (
+                crate::control::failure("unknown harness"),
+                cosmic::task::none(),
+            );
+        };
+        let machine = if request.machine == "local" {
+            String::new()
+        } else if let Some(machine) = self
+            .config
+            .machines
+            .iter()
+            .find(|machine| machine.id == request.machine || machine.label == request.machine)
+        {
+            machine.id.clone()
+        } else {
+            return (
+                crate::control::failure("unknown machine"),
+                cosmic::task::none(),
+            );
+        };
+        if !checked && !machine.is_empty() {
+            return (
+                crate::control::failure("folder was not checked"),
+                cosmic::task::none(),
+            );
+        }
+        if !checked && machine.is_empty() && !std::path::Path::new(&request.folder).is_dir() {
+            return (
+                crate::control::failure("folder does not exist"),
+                cosmic::task::none(),
+            );
+        }
+        let id = self.insert_remote(
+            harness,
+            machine,
+            request.folder.clone(),
+            request.title.clone(),
+        );
+        if request.prompt.trim().is_empty() {
+            return (
+                crate::control::success(serde_json::json!({ "thread": id })),
+                cosmic::task::none(),
+            );
+        }
+        let (value, task) = self.control_send(id, request.prompt.trim());
+        if value.get("ok") == Some(&serde_json::json!(true)) {
+            (
+                crate::control::success(serde_json::json!({ "thread": id })),
+                task,
+            )
+        } else {
+            (value, task)
+        }
+    }
+
+    fn insert_remote(
+        &mut self,
+        harness: String,
+        machine: String,
+        folder: String,
+        title: String,
+    ) -> u64 {
+        self.clock += 1;
+        let id = self.next_thread;
+        self.next_thread += 1;
+        let renamed = !title.trim().is_empty();
+        let title = if renamed { title } else { "New thread".into() };
+        self.threads.push(Thread {
+            id,
+            title,
+            harness,
+            model: String::new(),
+            reported_model: String::new(),
+            updated: self.clock,
+            exchanges: Vec::new(),
+            reasoning: String::new(),
+            tools: Vec::new(),
+            machine,
+            folder,
+            archived: false,
+            renamed,
+            origin: "remote".into(),
+            queue: Vec::new(),
+            log: Vec::new(),
+            log_at: 0,
+        });
+        self.save_threads();
+        id
+    }
+
+    fn control_send(&mut self, id: u64, text: &str) -> (serde_json::Value, Task<Message>) {
+        if self.threads.iter().all(|thread| thread.id != id) {
+            return (
+                crate::control::failure("unknown thread"),
+                cosmic::task::none(),
+            );
+        }
+        if self.thread_exited(id) {
+            return (
+                crate::control::failure("thread has exited"),
+                cosmic::task::none(),
+            );
+        }
+        let text = text.to_string();
+        if self.thread_busy(id) {
+            let room = self
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == id)
+                .is_some_and(|thread| {
+                    if thread.queue.len() >= 32 {
+                        false
+                    } else {
+                        thread.queue.push(text);
+                        true
+                    }
+                });
+            if !room {
+                return (
+                    crate::control::failure("thread is busy"),
+                    cosmic::task::none(),
+                );
+            }
+            return (
+                crate::control::success(serde_json::json!({ "thread": id, "queued": true })),
+                cosmic::task::none(),
+            );
+        }
+        let task = if id == self.thread_id {
+            self.pending_origin = "remote".into();
+            self.input = text;
+            self.send()
+        } else if self
+            .parked
+            .get(&id)
+            .is_some_and(|parked| parked.cmd_tx.is_some())
+        {
+            self.dispatch_parked(id, text)
+        } else {
+            match self.begin_background(id, Some(text)) {
+                Ok(task) => task,
+                Err(error) => return (crate::control::failure(error), cosmic::task::none()),
+            }
+        };
+        (
+            crate::control::success(serde_json::json!({ "thread": id, "queued": false })),
+            task,
+        )
+    }
+
+    fn control_stop(&mut self, id: u64) -> serde_json::Value {
+        if self.threads.iter().all(|thread| thread.id != id) {
+            return crate::control::failure("unknown thread");
+        }
+        let tx = if id == self.thread_id {
+            self.cmd_tx.clone()
+        } else {
+            self.parked
+                .get(&id)
+                .and_then(|parked| parked.cmd_tx.clone())
+        };
+        let Some(tx) = tx else {
+            return crate::control::failure("thread is not running");
+        };
+        if tx.send(PromptCmd::Cancel).is_err() {
+            return crate::control::failure("thread is not running");
+        }
+        crate::control::success(serde_json::json!({ "thread": id }))
+    }
+
+    fn control_close(&mut self, id: u64) -> serde_json::Value {
+        if self.threads.iter().all(|thread| thread.id != id) {
+            return crate::control::failure("unknown thread");
+        }
+        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) {
+            thread.queue.clear();
+        }
+        if id == self.thread_id {
+            self.stop_harness();
+        } else if self.parked.contains_key(&id) {
+            self.stop_parked(id);
+        }
+        self.push_log(
+            id,
+            serde_json::json!({ "kind": "status", "status": "idle" }),
+        );
+        crate::control::success(serde_json::json!({ "thread": id, "closed": true }))
+    }
+
+    fn thread_busy(&self, id: u64) -> bool {
+        if id == self.thread_id {
+            self.turn_active || self.pending_prompt.is_some()
+        } else {
+            self.parked
+                .get(&id)
+                .is_some_and(|parked| parked.turn_active || parked.pending_prompt.is_some())
+        }
+    }
+
+    fn thread_exited(&self, id: u64) -> bool {
+        if id == self.thread_id {
+            self.exit_status.is_some() && self.cmd_tx.is_none()
+        } else {
+            self.parked
+                .get(&id)
+                .is_some_and(|parked| parked.exit_status.is_some() && parked.cmd_tx.is_none())
+        }
+    }
+
+    fn dispatch_parked(&mut self, id: u64, text: String) -> Task<Message> {
+        let harness = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .map(|thread| thread.harness.clone())
+            .unwrap_or_default();
+        self.push_log(
+            id,
+            serde_json::json!({
+                "kind": "message",
+                "role": "user",
+                "origin": "remote",
+                "text": text,
+            }),
+        );
+        if let Some(parked) = self.parked.get_mut(&id) {
+            parked.turn_active = true;
+            parked.pending_user = Some(text.clone());
+            parked.pending_origin = "remote".into();
+            parked.pending_harness = harness;
+            parked.harness_status = "Running".into();
+            parked.last_active = Instant::now();
+            if let Some(tx) = &parked.cmd_tx {
+                let _ = tx.send(PromptCmd::User {
+                    text,
+                    model: String::new(),
+                    endpoint: EndpointConfig::fallback(),
+                    request: RequestParams::default(),
+                });
+            }
+        }
+        cosmic::task::none()
+    }
+
+    fn begin_background(
+        &mut self,
+        id: u64,
+        prompt: Option<String>,
+    ) -> Result<Task<Message>, String> {
+        let (kind, launch) = self.launch_for_thread(id)?;
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let harness = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .map(|thread| thread.harness.clone())
+            .unwrap_or_default();
+        let mut parked = self.parked.remove(&id).unwrap_or_else(blank_parked);
+        parked.cmd_tx = Some(cmd_tx);
+        parked.gen = parked.gen.wrapping_add(1);
+        parked.events = Some(Arc::new(Mutex::new(ev_rx)));
+        parked.starter = Some(Arc::new(Mutex::new(Some(StartPack {
+            kind,
+            launch,
+            cmd_rx: Some(cmd_rx),
+            ev_tx: Some(ev_tx),
+        }))));
+        parked.turn_active = prompt.is_some();
+        parked.pending_prompt = prompt.clone();
+        parked.pending_user = prompt.clone();
+        parked.pending_origin = "remote".into();
+        parked.pending_harness = harness;
+        parked.stopped_by_user = false;
+        parked.exit_status = None;
+        parked.exit_code = None;
+        parked.run_failed = false;
+        parked.run_error.clear();
+        parked.harness_status = "Starting".into();
+        parked.started = Some(Instant::now());
+        parked.last_active = Instant::now();
+        self.parked.insert(id, parked);
+        if let Some(text) = prompt {
+            self.push_log(
+                id,
+                serde_json::json!({
+                    "kind": "message",
+                    "role": "user",
+                    "origin": "remote",
+                    "text": text,
+                }),
+            );
+        }
+        self.push_log(
+            id,
+            serde_json::json!({ "kind": "status", "status": "running" }),
+        );
+        Ok(self.pump_id(id))
+    }
+
+    fn launch_for_thread(&self, id: u64) -> Result<(String, SessionLaunch), String> {
+        let thread = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .ok_or_else(|| "unknown thread".to_string())?;
+        let harness = self
+            .config
+            .harnesses
+            .iter()
+            .find(|item| item.label == thread.harness || item.id == thread.harness)
+            .ok_or_else(|| "unknown harness".to_string())?;
+        let machine = if thread.machine.is_empty() || thread.machine == "local" {
+            None
+        } else {
+            Some(
+                self.config
+                    .machines
+                    .iter()
+                    .find(|machine| machine.id == thread.machine || machine.label == thread.machine)
+                    .ok_or_else(|| "unknown machine".to_string())?,
+            )
+        };
+        let mut command = harness.command.clone();
+        let mut env = harness.env.clone();
+        let mut remote_host = String::new();
+        let mut remote_stop = Vec::new();
+        if let Some(machine) = machine {
+            command = machine.command_for(&harness.id, &command);
+            for (key, value) in &machine.env {
+                env.insert(key.clone(), value.clone());
+            }
+            remote_host = machine.ssh.clone();
+            if let Ok(stop) = launch::ssh_stop(&machine.ssh, &command) {
+                remote_stop = stop;
+            }
+        }
+        if command.is_empty() {
+            return Err("command missing".into());
+        }
+        if !crate::session::folder_path_ok(&thread.folder) {
+            return Err("folder must be an absolute path, not empty, relative, or home".into());
+        }
+        let endpoint = self.selected_endpoint();
+        Ok((
+            harness.kind.clone(),
+            SessionLaunch {
+                command,
+                work_dir: std::path::PathBuf::from(&thread.folder),
+                always_approve: harness.always_approve,
+                system_prompt: harness.system_prompt.clone(),
+                env,
+                model: thread.model.clone(),
+                endpoint_id: endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.id.clone())
+                    .unwrap_or_default(),
+                base_url: endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.base_url.clone())
+                    .unwrap_or_default(),
+                model_arg: harness.model_arg.clone(),
+                remote_host,
+                remote_stop,
+            },
+        ))
+    }
+
+    fn drain_focus_queue(&mut self) -> Task<Message> {
+        if self.turn_active || self.pending_prompt.is_some() || self.cmd_tx.is_none() {
+            return cosmic::task::none();
+        }
+        let id = self.thread_id;
+        let next = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == id)
+            .and_then(|thread| {
+                if thread.queue.is_empty() {
+                    None
+                } else {
+                    Some(thread.queue.remove(0))
+                }
+            });
+        let Some(text) = next else {
+            return cosmic::task::none();
+        };
+        self.pending_origin = "remote".into();
+        self.input = text;
+        self.send()
+    }
+
+    fn drain_parked_queue(&mut self, id: u64) {
+        let busy = self.parked.get(&id).is_some_and(|parked| {
+            parked.turn_active || parked.pending_prompt.is_some() || parked.cmd_tx.is_none()
+        });
+        if busy {
+            return;
+        }
+        let next = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == id)
+            .and_then(|thread| {
+                if thread.queue.is_empty() {
+                    None
+                } else {
+                    Some(thread.queue.remove(0))
+                }
+            });
+        if let Some(text) = next {
+            let _ = self.dispatch_parked(id, text);
+        }
+    }
+
+    fn push_log(&mut self, id: u64, mut body: serde_json::Value) {
+        let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) else {
+            return;
+        };
+        thread.log_at += 1;
+        if let Some(map) = body.as_object_mut() {
+            map.insert("cursor".into(), serde_json::json!(thread.log_at));
+        }
+        thread.log.push(body);
+        if thread.log.len() > 400 {
+            thread.log.remove(0);
+        }
+    }
+
+    fn note_agent(&mut self, id: u64, event: &AgentEvent) {
+        let body = match event {
+            AgentEvent::MessageDelta(text) => serde_json::json!({
+                "kind": "message",
+                "role": "assistant",
+                "text": text,
+            }),
+            AgentEvent::ToolUpsert {
+                name,
+                status,
+                result_summary,
+                ..
+            } => serde_json::json!({
+                "kind": "tool",
+                "name": name.clone().unwrap_or_else(|| "tool".into()),
+                "status": status.clone().unwrap_or_default(),
+                "result": result_summary.clone().unwrap_or_default(),
+            }),
+            AgentEvent::Ready => serde_json::json!({ "kind": "status", "status": "running" }),
+            AgentEvent::TurnFinished { .. } => {
+                serde_json::json!({ "kind": "status", "status": "idle" })
+            }
+            AgentEvent::Permission { .. } => {
+                serde_json::json!({ "kind": "status", "status": "waiting" })
+            }
+            AgentEvent::Error(_) => serde_json::json!({ "kind": "status", "status": "error" }),
+            AgentEvent::Exited { code } => {
+                let status = if self.thread_stopped(id) {
+                    "idle"
+                } else if *code == Some(0) {
+                    "exited"
+                } else {
+                    "error"
+                };
+                serde_json::json!({ "kind": "status", "status": status })
+            }
+            AgentEvent::Status(text) if !text.is_empty() => {
+                serde_json::json!({ "kind": "status", "status": text })
+            }
+            _ => return,
+        };
+        self.push_log(id, body);
+    }
+
+    fn thread_stopped(&self, id: u64) -> bool {
+        if id == self.thread_id {
+            self.stopped_by_user
+        } else {
+            self.parked
+                .get(&id)
+                .is_some_and(|parked| parked.stopped_by_user)
+        }
+    }
+
     fn stop_parked(&mut self, id: u64) {
         let Some(parked) = self.parked.get_mut(&id) else {
             return;
@@ -2267,6 +3083,7 @@ The notes file is the source for this update. Read it first, then summarize the 
     /// Returns true when the pump must stop.
     fn handle_event(&mut self, event: AgentEvent) -> bool {
         self.last_active = Instant::now();
+        self.note_agent(self.thread_id, &event);
         match event {
             AgentEvent::Ready => {
                 self.harness_status = "Ready".into();
@@ -2466,11 +3283,17 @@ The notes file is the source for this update. Read it first, then summarize the 
                 stderr_open: false,
                 usage: self.usage_line.clone(),
                 notice,
+                origin: if self.pending_origin == "remote" {
+                    "remote".into()
+                } else {
+                    "user".into()
+                },
             });
         }
         self.run_failed = false;
         self.commit_turn_history();
         self.remember_thread(true);
+        self.pending_origin.clear();
         if server::should_auto_stop(self.config.auto_stop_server, self.server_owned, stop_reason) {
             self.stop_server_queued = true;
         }
@@ -2499,6 +3322,11 @@ The notes file is the source for this update. Read it first, then summarize the 
                 stderr_open: self.stderr_tail.lines().count() <= 12,
                 usage: self.usage_line.clone(),
                 notice: String::new(),
+                origin: if self.pending_origin == "remote" {
+                    "remote".into()
+                } else {
+                    "user".into()
+                },
             });
         }
         if !assistant.is_empty() {
@@ -2514,6 +3342,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             "text": message,
             "stderr": self.stderr_tail,
         }));
+        self.pending_origin.clear();
         self.remember_thread(true);
     }
 
@@ -2866,6 +3695,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         let machine_id = thread
             .map(|thread| thread.machine.clone())
             .unwrap_or_default();
+        let remote = thread.is_some_and(|thread| thread.origin == "remote");
         let (status, status_text, elapsed, tokens, tail, attention) = if id == self.thread_id {
             let (status, text) = self.focus_status();
             let tail = crate::session::last_lines(&self.live_reply, 3);
@@ -2912,7 +3742,11 @@ The notes file is the source for this update. Read it first, then summarize the 
         let mut lines = widget::Column::new()
             .spacing(FRAME_GAP)
             .width(Length::Fill)
-            .push(ellipsis(title, true))
+            .push(ellipsis(title, true));
+        if remote {
+            lines = lines.push(remote_mark());
+        }
+        lines = lines
             .push(ellipsis(
                 format!(
                     "{} · {} · {}",
@@ -3227,7 +4061,11 @@ The notes file is the source for this update. Read it first, then summarize the 
         let mut lines = widget::Column::new()
             .spacing(FRAME_GAP)
             .width(Length::Fill)
-            .push(ellipsis(thread.title.clone(), true))
+            .push(ellipsis(thread.title.clone(), true));
+        if thread.origin == "remote" {
+            lines = lines.push(remote_mark());
+        }
+        lines = lines
             .push(ellipsis(
                 thread_caption(&thread.harness, &thread.reported_model, place),
                 false,
@@ -3838,6 +4676,10 @@ The notes file is the source for this update. Read it first, then summarize the 
             folder: String::new(),
             archived: false,
             renamed: false,
+            origin: "user".into(),
+            queue: Vec::new(),
+            log: Vec::new(),
+            log_at: 0,
         }];
         self.thread_id = 1;
         self.next_thread = 2;
@@ -4039,6 +4881,10 @@ The notes file is the source for this update. Read it first, then summarize the 
             folder,
             archived: false,
             renamed: false,
+            origin: "user".into(),
+            queue: Vec::new(),
+            log: Vec::new(),
+            log_at: 0,
         });
         self.exchanges.clear();
         self.reasoning.clear();
@@ -4216,6 +5062,10 @@ The notes file is the source for this update. Read it first, then summarize the 
                 folder: self.last_folder.clone(),
                 archived: false,
                 renamed: false,
+                origin: "user".into(),
+                queue: Vec::new(),
+                log: Vec::new(),
+                log_at: 0,
             });
             self.exchanges.clear();
             self.reasoning.clear();
@@ -4795,7 +5645,11 @@ The notes file is the source for this update. Read it first, then summarize the 
             );
         }
         for (index, exchange) in self.exchanges.iter().enumerate() {
-            children.push(user_bubble(&exchange.harness, &exchange.user));
+            children.push(user_bubble(
+                &exchange.harness,
+                &exchange.user,
+                &exchange.origin,
+            ));
             if !exchange.assistant.is_empty() {
                 children.push(markdown_view(&exchange.assistant));
             }
@@ -4815,7 +5669,11 @@ The notes file is the source for this update. Read it first, then summarize the 
             }
         }
         if let Some(user) = &self.pending_user {
-            children.push(user_bubble(&self.pending_harness, user));
+            children.push(user_bubble(
+                &self.pending_harness,
+                user,
+                &self.pending_origin,
+            ));
             if self.turn_active && self.live_reply.is_empty() {
                 children.push(widget::text::caption("Working…").into());
             }
@@ -4996,10 +5854,14 @@ fn push_capped(target: &mut String, text: &str) {
     }
 }
 
-fn user_bubble<'a>(harness: &'a str, text: &'a str) -> Element<'a, Message> {
-    widget::Column::new()
+fn user_bubble<'a>(harness: &'a str, text: &'a str, origin: &'a str) -> Element<'a, Message> {
+    let mut column = widget::Column::new()
         .spacing(2)
-        .push(widget::text::caption(harness))
+        .push(widget::text::caption(harness));
+    if origin == "remote" {
+        column = column.push(remote_mark());
+    }
+    column
         .push(widget::text::body(text).width(Length::Fill))
         .into()
 }
@@ -5195,6 +6057,16 @@ const FRAME_RADIUS: f32 = 8.0;
 const FRAME_PAD: f32 = 12.0;
 const FRAME_GAP: f32 = 8.0;
 
+fn status_word(status: crate::session::RunStatus) -> &'static str {
+    match status {
+        crate::session::RunStatus::Running => "running",
+        crate::session::RunStatus::Waiting => "waiting",
+        crate::session::RunStatus::Idle => "idle",
+        crate::session::RunStatus::Exited => "exited",
+        crate::session::RunStatus::Error => "error",
+    }
+}
+
 fn overview_columns(width: f32) -> usize {
     if width >= 1500.0 {
         3
@@ -5203,6 +6075,10 @@ fn overview_columns(width: f32) -> usize {
     } else {
         1
     }
+}
+
+fn remote_mark<'a>() -> Element<'a, Message> {
+    widget::text::caption("remote").into()
 }
 
 fn frame<'a>(
@@ -5645,6 +6521,7 @@ mod tests {
             stderr_open: false,
             usage: String::new(),
             notice: String::new(),
+            origin: String::new(),
         }];
         assert_eq!(
             thread_title(&exchanges),
@@ -5661,6 +6538,7 @@ mod tests {
             stderr_open: false,
             usage: String::new(),
             notice: String::new(),
+            origin: String::new(),
         }];
         assert!(thread_title(&exchanges).ends_with('…'));
         assert!(thread_title(&exchanges).chars().count() < 80);

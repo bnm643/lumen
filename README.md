@@ -461,6 +461,39 @@ A turn that ends with no assistant text and no tool result shows
 `idle_stop_minutes` in the config file stops a harness that has been idle
 for that many minutes. `0`, the default, leaves it running.
 
+## Control socket
+
+`control_socket` defaults to false. Set it to true to open a Unix socket
+at `$XDG_RUNTIME_DIR/lumen/control.sock`. The directory is mode 0700 and
+the socket is mode 0600. A connection from another user is rejected. A
+stale socket is removed on startup, and the file is removed on exit.
+
+Each request and response is one JSON object on its own line. `lumen ctl`
+sends those requests to the running instance and prints the JSON response.
+It exits non-zero when Lumen is not running or the socket is disabled.
+
+```
+lumen ctl list
+lumen ctl new --harness agent --machine gpu-box --folder /home/user/project --title "Notes" --prompt "Read the notes."
+lumen ctl send 4 "Continue from the last note."
+lumen ctl status 4
+lumen ctl tail 4 --since 0
+lumen ctl tail 4 --follow
+lumen ctl stop 4
+lumen ctl close 4
+```
+
+`machine` is `local` or a `[[machines]]` id such as `gpu-box`. `new` checks
+the folder the same way the window does, and rejects an empty path, a
+relative path, and home. A busy thread queues the next prompt. `tail`
+returns transcript events newer than `since`: messages, tool calls, and
+status changes. `close` stops that thread's process and keeps the
+transcript.
+
+A thread opened this way shows a remote badge in the thread list and on
+its Overview tile. You can type into it, stop it, or restart it, and
+those prompts sit in the same transcript.
+
 ## Session history
 
 Each launch appends JSONL under:

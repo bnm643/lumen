@@ -33,6 +33,9 @@ pub struct Config {
     /// Stop a harness that has been idle for this many minutes. 0 leaves it running.
     #[serde(default)]
     pub idle_stop_minutes: u64,
+    /// Opt-in Unix socket at `$XDG_RUNTIME_DIR/lumen/control.sock`. Off by default.
+    #[serde(default)]
+    pub control_socket: bool,
     #[serde(default = "default_interval")]
     pub stats_interval_ms: u64,
     #[serde(default)]
@@ -438,6 +441,8 @@ mod tests {
         let config = Config::parse(text).unwrap();
         assert!(config.auto_stop_server);
         assert_eq!(config.idle_stop_minutes, 0);
+        assert!(!config.control_socket);
+        assert!(text.contains("control_socket = false"));
         assert_eq!(config.endpoints[0].id, "inkling");
         assert_eq!(config.endpoints[0].base_url, "http://127.0.0.1:8080/v1");
         assert!(config.endpoints.iter().any(|item| item.id == "ollama"));

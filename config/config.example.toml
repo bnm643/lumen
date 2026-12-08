@@ -21,6 +21,11 @@ auto_stop_server = true
 # 0 leaves the process running. The default is off.
 idle_stop_minutes = 0
 
+# Opt-in socket for another process on this machine.
+# The file is $XDG_RUNTIME_DIR/lumen/control.sock, mode 0600.
+# false leaves it closed.
+control_socket = false
+
 # How often to refresh tokens/sec and VRAM, in milliseconds.
 # Values below 1000 are raised to 1000 so the window stays idle.
 stats_interval_ms = 3000

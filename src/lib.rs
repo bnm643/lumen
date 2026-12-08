@@ -4,6 +4,7 @@
 //! COSMIC window (behind the `gui` feature).
 
 pub mod config;
+pub mod control;
 pub mod events;
 pub mod harness;
 pub mod history;
