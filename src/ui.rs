@@ -1336,7 +1336,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
         let older = Thread {
             id: 1,
-            title: "List the open items.".into(),
+            title: "List the open items in the weekly status draft".into(),
             harness: "Hermes".into(),
             model: "qwen".into(),
             reported_model: "qwen".into(),
@@ -1354,13 +1354,13 @@ The notes file is the source for this update. Read it first, then summarize the 
             reasoning: String::new(),
             tools: Vec::new(),
             machine: "gpu".into(),
-            folder: "/home/user/notes".into(),
+            folder: "/home/user/notes/projects/weekly-status/open-items".into(),
             archived: false,
-            renamed: false,
+            renamed: true,
         };
         let current = Thread {
             id: 2,
-            title: thread_title(&self.exchanges),
+            title: "Read notes.md and draft a short status update for the quarterly review".into(),
             harness: "Grok Build".into(),
             model: "inkling".into(),
             reported_model: "inkling".into(),
@@ -1369,9 +1369,9 @@ The notes file is the source for this update. Read it first, then summarize the 
             reasoning: self.reasoning.clone(),
             tools: self.tools.clone(),
             machine: String::new(),
-            folder: "/home/user/work".into(),
+            folder: "/home/user/work/projects/notes/weekly-status/drafts".into(),
             archived: false,
-            renamed: false,
+            renamed: true,
         };
         let archived = Thread {
             id: 3,
@@ -1409,7 +1409,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         );
         let remote = Thread {
             id: 4,
-            title: "Check the remote disk".into(),
+            title: "Check the remote disk on the GPU box and report free space".into(),
             harness: "Cursor".into(),
             model: "composer".into(),
             reported_model: "composer".into(),
@@ -1427,7 +1427,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             reasoning: String::new(),
             tools: Vec::new(),
             machine: "gpu".into(),
-            folder: "/home/user/work".into(),
+            folder: "/home/user/work/remote/disk/reports/free-space".into(),
             archived: false,
             renamed: true,
         };
@@ -1436,8 +1436,11 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.next_thread = 5;
         self.clock = 3;
         self.show_overview = true;
-        self.last_folder = "/home/user/work".into();
-        self.recent_folders = vec!["/home/user/work".into(), "/home/user/notes".into()];
+        self.last_folder = "/home/user/work/projects/notes/weekly-status/drafts".into();
+        self.recent_folders = vec![
+            "/home/user/work/projects/notes/weekly-status/drafts".into(),
+            "/home/user/notes/projects/weekly-status/open-items".into(),
+        ];
         self.turn_active = true;
         self.harness_status = "Running".into();
         self.live_reply =
@@ -2800,8 +2803,7 @@ The notes file is the source for this update. Read it first, then summarize the 
 
     fn overview_grid(&self) -> Element<'_, Message> {
         let (width, _) = self.logical_size();
-        let columns = if width >= 900.0 { 2 } else { 1 };
-        let space = cosmic::theme::spacing().space_s;
+        let columns = overview_columns(width);
         let ids: Vec<u64> = self
             .threads
             .iter()
@@ -2809,21 +2811,30 @@ The notes file is the source for this update. Read it first, then summarize the 
             .map(|thread| thread.id)
             .collect();
         let mut grid = widget::Column::new()
-            .spacing(space)
+            .spacing(FRAME_GAP)
             .width(Length::Fill)
             .push(widget::text::title4("Overview"));
-        let mut row = widget::Row::new().spacing(space).width(Length::Fill);
+        let mut row = widget::Row::new()
+            .spacing(FRAME_GAP)
+            .align_y(Alignment::Start)
+            .width(Length::Fill);
         let mut count = 0;
         for id in ids {
             row = row.push(self.overview_tile(id));
             count += 1;
             if count == columns {
                 grid = grid.push(row);
-                row = widget::Row::new().spacing(space).width(Length::Fill);
+                row = widget::Row::new()
+                    .spacing(FRAME_GAP)
+                    .align_y(Alignment::Start)
+                    .width(Length::Fill);
                 count = 0;
             }
         }
         if count > 0 {
+            for _ in count..columns {
+                row = row.push(widget::space::horizontal());
+            }
             grid = grid.push(row);
         }
         widget::scrollable(grid)
@@ -2899,16 +2910,11 @@ The notes file is the source for this update. Read it first, then summarize the 
             crate::session::RunStatus::Exited | crate::session::RunStatus::Error => Presence::Error,
         };
         let mut lines = widget::Column::new()
-            .spacing(4)
+            .spacing(FRAME_GAP)
             .width(Length::Fill)
-            .push(
-                widget::text::body(title)
-                    .width(Length::Fill)
-                    .wrapping(Wrapping::None)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
-            )
-            .push(
-                widget::text::caption(format!(
+            .push(ellipsis(title, true))
+            .push(ellipsis(
+                format!(
                     "{} · {} · {}",
                     self.machine_label(&machine_id),
                     if harness.is_empty() {
@@ -2921,45 +2927,40 @@ The notes file is the source for this update. Read it first, then summarize the 
                     } else {
                         model.as_str()
                     }
-                ))
-                .width(Length::Fill)
-                .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
-            )
-            .push(
-                widget::text::caption(if folder.is_empty() {
+                ),
+                false,
+            ))
+            .push(ellipsis(
+                if folder.is_empty() {
                     "No folder".to_string()
                 } else {
                     folder
-                })
-                .width(Length::Fill)
-                .wrapping(Wrapping::None)
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
-            )
+                },
+                false,
+            ))
             .push(
                 widget::Row::new()
-                    .spacing(8)
+                    .spacing(FRAME_GAP)
                     .align_y(Alignment::Center)
+                    .width(Length::Fill)
                     .push(status_dot(kind))
-                    .push(widget::text::caption(format!("{status_text} · {elapsed}"))),
+                    .push(ellipsis(format!("{status_text} · {elapsed}"), false)),
             );
         if !tokens.is_empty() {
-            lines = lines.push(widget::text::caption(tokens));
+            lines = lines.push(ellipsis(tokens, false));
         }
         if attention {
-            lines = lines.push(widget::text::caption("Needs attention"));
+            lines = lines.push(ellipsis("Needs attention", false));
         }
         if !tail.is_empty() {
-            lines = lines.push(
-                widget::text::caption(tail)
-                    .width(Length::Fill)
-                    .wrapping(Wrapping::WordOrGlyph),
-            );
+            lines = lines.push(muted_mono(tail));
         }
-        widget::button::custom(widget::container(lines).padding(8).width(Length::Fill))
-            .on_press(Message::OpenThread(id))
-            .width(Length::Fill)
-            .into()
+        card_button(
+            lines,
+            Message::OpenThread(id),
+            id == self.thread_id,
+            attention,
+        )
     }
 
     fn exit_panel(&self) -> Element<'_, Message> {
@@ -2979,11 +2980,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .wrapping(Wrapping::WordOrGlyph),
             );
         }
-        widget::container(column)
-            .class(cosmic::theme::style::Container::Card)
-            .padding(cosmic::theme::spacing().space_s)
-            .width(Length::Fill)
-            .into()
+        frame(column, false, false)
     }
 
     fn folder_picker(&self) -> Element<'_, Message> {
@@ -3028,11 +3025,12 @@ The notes file is the source for this update. Read it first, then summarize the 
         column = column.push(widget::text::caption("Recent"));
         for path in &self.recent_folders {
             let path = path.clone();
-            column = column.push(
-                widget::button::text(path.clone())
-                    .on_press(Message::PickRecent(path))
-                    .width(Length::Fill),
-            );
+            column = column.push(card_button(
+                ellipsis(path.clone(), false),
+                Message::PickRecent(path),
+                false,
+                false,
+            ));
         }
         if !error.is_empty() {
             column = column.push(widget::text::caption(error.to_string()));
@@ -3209,10 +3207,11 @@ The notes file is the source for this update. Read it first, then summarize the 
 
     fn thread_row(&self, index: usize) -> Element<'_, Message> {
         let thread = &self.threads[index];
-        let title = widget::text::body(thread.title.clone())
-            .width(Length::Fill)
-            .wrapping(Wrapping::None)
-            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        let selected = thread.id == self.thread_id;
+        let attention = self
+            .parked
+            .get(&thread.id)
+            .is_some_and(|parked| parked.attention);
         let place = self
             .config
             .machines
@@ -3220,66 +3219,47 @@ The notes file is the source for this update. Read it first, then summarize the 
             .find(|machine| machine.id == thread.machine)
             .map(|machine| machine.label.as_str())
             .unwrap_or("");
-        let caption_text = thread_caption(&thread.harness, &thread.reported_model, place);
-        let caption = widget::text::caption(caption_text)
-            .width(Length::Fill)
-            .wrapping(Wrapping::None)
-            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
         let folder_text = if thread.folder.is_empty() {
             "No folder".to_string()
         } else {
             thread.folder.clone()
         };
-        let folder = widget::text::caption(folder_text)
+        let mut lines = widget::Column::new()
+            .spacing(FRAME_GAP)
             .width(Length::Fill)
-            .wrapping(Wrapping::None)
-            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-        let mut body = widget::Column::new()
-            .spacing(2)
-            .width(Length::Fill)
-            .push(title)
-            .push(caption)
-            .push(folder);
-        if self
-            .parked
-            .get(&thread.id)
-            .is_some_and(|parked| parked.attention)
-        {
-            body = body.push(
-                widget::text::caption("Needs attention")
-                    .width(Length::Fill)
-                    .wrapping(Wrapping::None),
-            );
+            .push(ellipsis(thread.title.clone(), true))
+            .push(ellipsis(
+                thread_caption(&thread.harness, &thread.reported_model, place),
+                false,
+            ))
+            .push(ellipsis(folder_text, false));
+        if attention {
+            lines = lines.push(ellipsis("Needs attention", false));
         }
-        let open = widget::button::custom(body)
-            .on_press(Message::OpenThread(thread.id))
-            .width(Length::Fill);
-        let menu = widget::button::text(if self.thread_menu == Some(thread.id) {
+        let id = thread.id;
+        let open = widget::button::custom(lines)
+            .padding(0)
+            .width(Length::Fill)
+            .class(cosmic::theme::Button::Link)
+            .on_press(Message::OpenThread(id));
+        let menu_label = if self.thread_menu == Some(id) {
             "Close"
         } else {
             "Actions"
-        })
-        .on_press(Message::ThreadMenu(thread.id))
-        .width(Length::Fill);
-        let row = widget::Column::new()
-            .spacing(4)
+        };
+        let mut inner = widget::Column::new()
+            .spacing(FRAME_GAP)
             .width(Length::Fill)
             .push(open)
-            .push(menu);
-        let mut column = widget::Column::new().spacing(4).width(Length::Fill);
-        if thread.id == self.thread_id {
-            column = column.push(
-                widget::container(row)
-                    .class(cosmic::theme::style::Container::Card)
-                    .width(Length::Fill),
+            .push(
+                widget::button::text(menu_label)
+                    .class(cosmic::theme::Button::Link)
+                    .on_press(Message::ThreadMenu(id)),
             );
-        } else {
-            column = column.push(row);
+        if self.thread_menu == Some(id) {
+            inner = inner.push(self.thread_actions(id, thread.archived));
         }
-        if self.thread_menu == Some(thread.id) {
-            column = column.push(self.thread_actions(thread.id, thread.archived));
-        }
-        column.into()
+        frame(inner, selected, attention)
     }
 
     fn thread_actions(&self, id: u64, archived: bool) -> Element<'_, Message> {
@@ -3402,11 +3382,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .into(),
             ));
-        widget::container(body)
-            .class(cosmic::theme::style::Container::Card)
-            .padding(space.space_s)
-            .width(Length::Fill)
-            .into()
+        frame(body, false, false)
     }
 
     fn agent_rail(&self) -> Element<'_, Message> {
@@ -3748,16 +3724,15 @@ The notes file is the source for this update. Read it first, then summarize the 
                 text_field("8080", &self.port_text, Message::Port),
             ))
             .push(wrap_line("Command preview".into()))
-            .push(
-                widget::container(
-                    widget::text::monotext(preview)
-                        .width(Length::Fill)
-                        .wrapping(Wrapping::WordOrGlyph),
-                )
-                .class(cosmic::theme::style::Container::Card)
-                .padding(8)
-                .width(Length::Fill),
-            )
+            .push(frame(
+                widget::text(preview)
+                    .size(12.0)
+                    .font(cosmic::font::mono())
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::WordOrGlyph),
+                false,
+                false,
+            ))
             .push(labeled(
                 "Preset",
                 dropdown_owned(presets, self.preset_index, Message::Preset),
@@ -4876,16 +4851,21 @@ The notes file is the source for this update. Read it first, then summarize the 
             let (cap, _) = panel_caps(self.logical_size().1);
             let lines = body.lines().filter(|line| !line.is_empty()).count().max(1);
             let height = ((lines as f32) * 22.0 + 8.0).clamp(40.0, cap);
-            column = column.push(
-                widget::container(
-                    widget::scrollable(widget::text::body(body).width(Length::Fill))
-                        .height(Length::Fixed(height))
-                        .width(Length::Fill),
+            column = column.push(frame(
+                widget::scrollable(
+                    widget::container(
+                        widget::text::body(body)
+                            .width(Length::Fill)
+                            .wrapping(Wrapping::WordOrGlyph),
+                    )
+                    .padding([0.0, 16.0, 0.0, 0.0])
+                    .width(Length::Fill),
                 )
-                .class(cosmic::theme::style::Container::Card)
-                .padding(cosmic::theme::spacing().space_s)
+                .height(Length::Fixed(height))
                 .width(Length::Fill),
-            );
+                false,
+                false,
+            ));
         }
         column.into()
     }
@@ -4925,12 +4905,16 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .push(
                         widget::text::caption(row.name.clone())
                             .width(Length::Fixed(name_width))
-                            .font(iced::Font::MONOSPACE),
+                            .font(iced::Font::MONOSPACE)
+                            .wrapping(Wrapping::None)
+                            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
                     )
                     .push(
                         widget::text::caption(summary)
                             .width(Length::Fill)
-                            .font(iced::Font::MONOSPACE),
+                            .font(iced::Font::MONOSPACE)
+                            .wrapping(Wrapping::None)
+                            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
                     )
                     .push(
                         widget::text::caption(row.status.clone())
@@ -4981,10 +4965,12 @@ The notes file is the source for this update. Read it first, then summarize the 
             .push(send)
             .push(cancel);
         if let Some(permission) = &self.permission {
-            row = row.push(widget::text::caption(format!(
-                "Permission: {}",
-                permission.title
-            )));
+            row = row.push(
+                widget::text::caption(format!("Permission: {}", permission.title))
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            );
             for option in &permission.options {
                 let key = permission.key;
                 let id = option.id.clone();
@@ -5182,7 +5168,11 @@ fn thread_caption(harness: &str, reported: &str, place: &str) -> String {
 }
 
 fn one_line(text: String) -> Element<'static, Message> {
-    widget::text::caption(text).wrapping(Wrapping::None).into()
+    widget::text::caption(text)
+        .width(Length::Fill)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .into()
 }
 
 fn labeled<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
@@ -5200,6 +5190,136 @@ fn labeled<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Mes
 
 /// Right padding that stays clear of the vertical scrollbar.
 const SCROLL_GUTTER: f32 = 20.0;
+/// Shared frame: small corners, one padding step, one gap step.
+const FRAME_RADIUS: f32 = 8.0;
+const FRAME_PAD: f32 = 12.0;
+const FRAME_GAP: f32 = 8.0;
+
+fn overview_columns(width: f32) -> usize {
+    if width >= 1500.0 {
+        3
+    } else if width >= 900.0 {
+        2
+    } else {
+        1
+    }
+}
+
+fn frame<'a>(
+    content: impl Into<Element<'a, Message>>,
+    selected: bool,
+    attention: bool,
+) -> Element<'a, Message> {
+    widget::container(content)
+        .padding(FRAME_PAD)
+        .width(Length::Fill)
+        .class(cosmic::theme::style::Container::custom(move |theme| {
+            let component = &theme.current_container().component;
+            let fill = if selected {
+                theme.cosmic().primary(theme.transparent).component.base
+            } else {
+                component.base
+            };
+            let accent = selected || attention;
+            cosmic::widget::container::Style {
+                icon_color: Some(component.on.into()),
+                text_color: Some(component.on.into()),
+                background: Some(cosmic::iced::Background::Color(fill.into())),
+                border: cosmic::iced::Border {
+                    color: if accent {
+                        theme.cosmic().accent.base.into()
+                    } else {
+                        component.divider.into()
+                    },
+                    width: 1.0,
+                    radius: FRAME_RADIUS.into(),
+                },
+                ..cosmic::widget::container::Style::default()
+            }
+        }))
+        .into()
+}
+
+fn card_style(
+    theme: &cosmic::Theme,
+    selected: bool,
+    attention: bool,
+    hover: bool,
+) -> cosmic::widget::button::Style {
+    let component = &theme.current_container().component;
+    let fill = if selected {
+        theme.cosmic().primary(theme.transparent).component.base
+    } else if hover {
+        component.hover
+    } else {
+        component.base
+    };
+    let accent = selected || attention;
+    let mut style = cosmic::widget::button::Style::new();
+    style.background = Some(cosmic::iced::Background::Color(fill.into()));
+    style.border_radius = FRAME_RADIUS.into();
+    style.border_width = 1.0;
+    style.border_color = if accent {
+        theme.cosmic().accent.base.into()
+    } else {
+        component.divider.into()
+    };
+    style.text_color = Some(component.on.into());
+    style
+}
+
+fn card_button<'a>(
+    content: impl Into<Element<'a, Message>>,
+    message: Message,
+    selected: bool,
+    attention: bool,
+) -> Element<'a, Message> {
+    widget::button::custom(content)
+        .padding(FRAME_PAD)
+        .width(Length::Fill)
+        .on_press(message)
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_focused, theme| card_style(theme, selected, attention, false)),
+            disabled: Box::new(move |theme| card_style(theme, selected, attention, false)),
+            hovered: Box::new(move |_focused, theme| card_style(theme, selected, attention, true)),
+            pressed: Box::new(move |_focused, theme| card_style(theme, selected, attention, true)),
+        })
+        .into()
+}
+
+fn ellipsis<'a>(
+    text: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    body: bool,
+) -> Element<'a, Message> {
+    let text = if body {
+        widget::text::body(text)
+    } else {
+        widget::text::caption(text)
+    };
+    text.width(Length::Fill)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .into()
+}
+
+fn muted_text(theme: &cosmic::Theme) -> cosmic::iced::widget::text::Style {
+    let mut color = theme.current_container().component.on;
+    color.alpha *= 0.65;
+    cosmic::iced::widget::text::Style {
+        color: Some(color.into()),
+        ..cosmic::iced::widget::text::Style::default()
+    }
+}
+
+fn muted_mono<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::text(text)
+        .size(12.0)
+        .font(cosmic::font::mono())
+        .width(Length::Fill)
+        .wrapping(Wrapping::WordOrGlyph)
+        .class(cosmic::theme::style::Text::Custom(muted_text))
+        .into()
+}
 
 fn pane_scroll<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::scrollable(
@@ -5390,12 +5510,13 @@ fn error_block<'a>(
         .spacing(cosmic::theme::spacing().space_xxs)
         .width(Length::Fill);
     if !error.is_empty() {
-        column = column.push(
-            widget::container(widget::text::body(error).width(Length::Fill))
-                .class(cosmic::theme::style::Container::Card)
-                .padding(cosmic::theme::spacing().space_s)
-                .width(Length::Fill),
-        );
+        column = column.push(frame(
+            widget::text::body(error)
+                .width(Length::Fill)
+                .wrapping(Wrapping::WordOrGlyph),
+            false,
+            true,
+        ));
     }
     if !stderr.is_empty() {
         let label = if open {
@@ -5405,16 +5526,23 @@ fn error_block<'a>(
         };
         column = column.push(widget::button::standard(label).on_press(toggle));
         if open {
-            column = column.push(
-                widget::container(
-                    widget::scrollable(widget::text::monotext(stderr).width(Length::Fill))
-                        .height(Length::Fixed(120.0))
-                        .width(Length::Fill),
+            column = column.push(frame(
+                widget::scrollable(
+                    widget::container(
+                        widget::text(stderr)
+                            .size(12.0)
+                            .font(cosmic::font::mono())
+                            .width(Length::Fill)
+                            .wrapping(Wrapping::WordOrGlyph),
+                    )
+                    .padding([0.0, 16.0, 0.0, 0.0])
+                    .width(Length::Fill),
                 )
-                .class(cosmic::theme::style::Container::Card)
-                .padding(cosmic::theme::spacing().space_s)
+                .height(Length::Fixed(120.0))
                 .width(Length::Fill),
-            );
+                false,
+                false,
+            ));
         }
     }
     column.into()
@@ -5448,33 +5576,35 @@ fn notice_banner<'a>(
         )
         .into()
     };
-    widget::container(
+    frame(
         widget::Row::new()
-            .spacing(cosmic::theme::spacing().space_xs)
+            .spacing(FRAME_GAP)
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .push(body)
             .push(widget::button::text("Dismiss").on_press(dismiss)),
+        false,
+        false,
     )
-    .class(cosmic::theme::style::Container::Card)
-    .padding([4, 8])
-    .width(Length::Fill)
-    .into()
 }
 
 fn code_block<'a>(code: String) -> Element<'a, Message> {
-    widget::container(widget::text::monotext(code).width(Length::Fill))
-        .class(cosmic::theme::style::Container::Card)
-        .padding(12)
-        .width(Length::Fill)
-        .into()
+    frame(
+        widget::text(code)
+            .size(12.0)
+            .font(cosmic::font::mono())
+            .width(Length::Fill)
+            .wrapping(Wrapping::WordOrGlyph),
+        false,
+        false,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        newest_first, panel_caps, should_retry_models, thread_caption, thread_title, wide_columns,
-        Exchange,
+        newest_first, overview_columns, panel_caps, should_retry_models, thread_caption,
+        thread_title, wide_columns, Exchange,
     };
 
     #[test]
@@ -5485,6 +5615,13 @@ mod tests {
             "OpenCode · opencode/big-pickle"
         );
         assert!(!thread_caption("OpenCode", "", "GPU box").contains("grok-4"));
+    }
+
+    #[test]
+    fn overview_uses_two_columns_at_1280_and_three_at_1600() {
+        assert_eq!(overview_columns(1280.0), 2);
+        assert_eq!(overview_columns(1600.0), 3);
+        assert_eq!(overview_columns(800.0), 1);
     }
 
     #[test]
