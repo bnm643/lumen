@@ -183,8 +183,28 @@ Use `env_key` for the variable name. Do not paste a key into that file if
 you keep it in a shared dotfiles repo. If Grok asks Lumen to authenticate,
 sign in with the `grok` command. Lumen has no key field and will not store one.
 
-Changing the model dropdown does not restart an ACP process. To pin a Grok
-model key, put `--model` and the key in that harness's `command`.
+The model chosen in the window is sent with `session/set_model` when the
+session starts, and again before the next prompt if the selection changes.
+The line under the model dropdown shows the id the harness reports for the
+session. That does not restart the process. To also pass the id on the
+command line, set `model_arg` (for example `--model {model}`). `{endpoint}`
+and `{base_url}` are the other placeholders. A trailing `stdio` argument
+stays last.
+
+A harness can receive its own environment. The table name is the harness id:
+
+```toml
+[harness.grok.env]
+GROK_HOME = "/path/to/grok-home"
+```
+
+The same `env` table can sit directly on a `[[harnesses]]` entry. Values are
+passed only to that process. Do not put secrets here; name a variable the
+harness already expects, or point `GROK_HOME` at a directory.
+
+If the harness returns an authentication error, Lumen says that the harness
+needs its own login, or a local model in the harness's own settings. There
+is no key field and nothing is collected.
 
 ### Hermes
 
@@ -257,8 +277,24 @@ Each launch appends JSONL under:
 ```
 
 or `$XDG_DATA_HOME/agent-viewer/sessions/` when that variable is set. Lines
-are `user`, `reasoning`, `assistant`, and `tool` records. `--demo` does not
-write history.
+are `user`, `reasoning`, `assistant`, `tool`, and `error` records. An
+`error` record includes the message and the harness stderr tail, so a failed
+run is not stored as only the user's message. `--demo` does not write
+history.
+
+If a harness exits before it answers, the conversation shows that error and
+an expandable block with the last 50 stderr lines. A later "stopped" status
+does not replace that text.
+
+Auto-stop runs only after a turn that finishes (`end_turn` and the same
+kind of completion). A prompt error or a harness crash leaves the local
+server running.
+
+If the selected endpoint is the one named by `[server].endpoint` and it is
+not up, Send starts `[server].command` and waits for `/health` before the
+harness sees the prompt. When that server cannot be started, Send stops
+immediately with "Local server not running" instead of leaving the harness
+to retry.
 
 ## Privacy
 

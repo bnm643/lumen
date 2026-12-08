@@ -7,10 +7,11 @@
 //! object per line. Tool calls are reported by the agent (Grok Build and Hermes
 //! both execute them) and shown with status and elapsed time.
 
-use super::{spawn_driver, stderr_status, HarnessDriver};
+use super::{apply_model_arg, capture_stderr, spawn_driver, HarnessDriver, StderrLog};
 use crate::config::EndpointConfig;
 use crate::events::{
     summarize_json, text_of, truncate, AgentEvent, PermissionOption, PromptCmd, SessionLaunch,
+    AUTH_HINT,
 };
 use crate::redact::redact;
 use crate::server::{force_kill, stop_child};
@@ -47,6 +48,16 @@ struct PermWait {
     rpc_id: Value,
 }
 
+struct ModelSync {
+    reported: String,
+    /// Prompt waiting for `session/set_model` to finish.
+    queued: Option<String>,
+    /// Model id sent in the outstanding `session/set_model` request.
+    requested: String,
+    /// True once the UI has been told it can send a prompt.
+    ready: bool,
+}
+
 struct Guard {
     child: Option<Child>,
 }
@@ -64,61 +75,91 @@ pub async fn collect_one_turn(
     work_dir: &Path,
     prompt: &str,
 ) -> Result<Vec<AgentEvent>, String> {
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let launch = SessionLaunch {
         command: command.to_vec(),
         work_dir: work_dir.to_path_buf(),
         always_approve: true,
-        system_prompt: None,
+        ..SessionLaunch::default()
     };
+    let events = drive_turn(launch, prompt).await;
+    if let Some(AgentEvent::Error(message)) = events.iter().find(|event| {
+        matches!(event, AgentEvent::Error(_))
+            && !events.iter().any(|event| {
+                matches!(event, AgentEvent::TurnFinished { stop_reason } if stop_reason == "end_turn")
+            })
+    }) {
+        return Err(message.clone());
+    }
+    if events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::TurnFinished { .. } | AgentEvent::Exited))
+    {
+        return Ok(events);
+    }
+    Err("timed out waiting for the agent".into())
+}
+
+/// Run one prompt and return every event, including a failure and stderr.
+pub async fn drive_turn(launch: SessionLaunch, prompt: &str) -> Vec<AgentEvent> {
+    let model = launch.model.clone();
+    let endpoint = EndpointConfig {
+        id: launch.endpoint_id.clone(),
+        label: launch.endpoint_id.clone(),
+        base_url: if launch.base_url.is_empty() {
+            EndpointConfig::fallback().base_url
+        } else {
+            launch.base_url.clone()
+        },
+        api_key_env: None,
+        default_model: None,
+    };
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
     Box::new(AcpHarness).start(launch, cmd_rx, ev_tx);
     let mut events = Vec::new();
+    let mut sent = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        let event = tokio::time::timeout_at(deadline, ev_rx.recv())
-            .await
-            .map_err(|_| "timed out waiting for the agent".to_string())?
-            .ok_or_else(|| "agent closed the event stream".to_string())?;
-        match event {
-            AgentEvent::Ready => {
-                cmd_tx
-                    .send(PromptCmd::User {
-                        text: prompt.to_string(),
-                        model: String::new(),
-                        endpoint: EndpointConfig::fallback(),
-                    })
-                    .map_err(|_| "agent command channel closed".to_string())?;
-                events.push(AgentEvent::Ready);
-            }
-            AgentEvent::Error(message) => {
-                events.push(AgentEvent::Error(message.clone()));
-                let _ = cmd_tx.send(PromptCmd::Shutdown);
-                return Err(message);
-            }
-            AgentEvent::TurnFinished { stop_reason } => {
-                events.push(AgentEvent::TurnFinished { stop_reason });
+        let event = match tokio::time::timeout_at(deadline, ev_rx.recv()).await {
+            Ok(Some(event)) => event,
+            _ => break,
+        };
+        let stop = matches!(event, AgentEvent::Exited | AgentEvent::TurnFinished { .. });
+        let ready = matches!(event, AgentEvent::Ready);
+        let failed = matches!(event, AgentEvent::Error(_));
+        events.push(event);
+        if ready && !sent {
+            sent = true;
+            if cmd_tx
+                .send(PromptCmd::User {
+                    text: prompt.to_string(),
+                    model: model.clone(),
+                    endpoint: endpoint.clone(),
+                })
+                .is_err()
+            {
                 break;
             }
-            other => {
-                let stop = matches!(other, AgentEvent::Exited);
-                events.push(other);
-                if stop {
-                    break;
+        }
+        if stop || (failed && sent) {
+            let _ = cmd_tx.send(PromptCmd::Shutdown);
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while let Some(event) = ev_rx.recv().await {
+                    let done = matches!(event, AgentEvent::Exited);
+                    events.push(event);
+                    if done {
+                        break;
+                    }
                 }
-            }
+            })
+            .await;
+            break;
+        }
+        if failed && !sent {
+            break;
         }
     }
-    let _ = cmd_tx.send(PromptCmd::Shutdown);
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(event) = ev_rx.recv().await {
-            if matches!(event, AgentEvent::Exited) {
-                break;
-            }
-        }
-    })
-    .await;
-    Ok(events)
+    events
 }
 
 async fn run_acp(
@@ -130,21 +171,36 @@ async fn run_acp(
         return Err("harness command is empty".into());
     }
     let cwd = std::path::absolute(&launch.work_dir).unwrap_or_else(|_| launch.work_dir.clone());
-    let mut command = Command::new(&launch.command[0]);
+    let argv = apply_model_arg(
+        &launch.command,
+        launch.model_arg.as_deref(),
+        &launch.model,
+        &launch.endpoint_id,
+        &launch.base_url,
+    );
+    if argv.is_empty() {
+        return Err("harness command is empty".into());
+    }
+    let mut command = Command::new(&argv[0]);
     command
-        .args(&launch.command[1..])
+        .args(&argv[1..])
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in &launch.env {
+        if crate::config::is_env_name(key) {
+            command.env(key, value);
+        }
+    }
     #[cfg(unix)]
     {
         command.process_group(0);
     }
     let mut child = command
         .spawn()
-        .map_err(|err| format!("could not start {}: {err}", launch.command[0]))?;
+        .map_err(|err| format!("could not start {}: {err}", argv[0]))?;
     let stdin = child
         .stdin
         .take()
@@ -164,9 +220,10 @@ async fn run_acp(
     tokio::spawn(async move {
         read_stdout(stdout, msg_tx).await;
     });
-    let status_tx = events.clone();
+    let stderr_log = std::sync::Arc::new(StderrLog::new());
+    let stderr_task = stderr_log.clone();
     tokio::spawn(async move {
-        stderr_status(stderr, status_tx).await;
+        capture_stderr(stderr, stderr_task).await;
     });
 
     let mut next_id: i64 = 1;
@@ -175,6 +232,13 @@ async fn run_acp(
     let mut tool_started: HashMap<String, Instant> = HashMap::new();
     let mut perm_seq: u64 = 1;
     let mut perms: Vec<PermWait> = Vec::new();
+    let mut models = ModelSync {
+        reported: String::new(),
+        queued: None,
+        requested: launch.model.clone(),
+        ready: false,
+    };
+    let mut closed_by_client = false;
 
     let init_id = next_id;
     next_id += 1;
@@ -218,17 +282,22 @@ async fn run_acp(
                             &mut tool_started,
                             &mut perm_seq,
                             &mut perms,
+                            &mut models,
                         ).await? {
-                            return Err(err);
+                            return finish_early(&events, &stderr_log, &err).await;
                         }
                     }
                 }
             }
             cmd = cmds.recv() => {
                 match cmd {
-                    None | Some(PromptCmd::Shutdown) => break,
+                    None | Some(PromptCmd::Shutdown) => {
+                        closed_by_client = true;
+                        break;
+                    }
                     Some(PromptCmd::Cancel) => {
                         if session_id.is_none() {
+                            closed_by_client = true;
                             break;
                         }
                         if let Some(session_id) = &session_id {
@@ -239,8 +308,8 @@ async fn run_acp(
                             })).await?;
                         }
                     }
-                    Some(PromptCmd::User { text, .. }) => {
-                        let Some(session_id) = &session_id else {
+                    Some(PromptCmd::User { text, model, .. }) => {
+                        let Some(session) = session_id.clone() else {
                             let _ = events.send(AgentEvent::Error(
                                 "the harness has no session yet".into(),
                             ));
@@ -249,18 +318,13 @@ async fn run_acp(
                             });
                             continue;
                         };
-                        let id = next_id;
-                        next_id += 1;
-                        write_msg(&mut stdin, &json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "method": "session/prompt",
-                            "params": {
-                                "sessionId": session_id,
-                                "prompt": [{"type": "text", "text": text}]
-                            }
-                        })).await?;
-                        pending.insert(id, "prompt");
+                        if !model.is_empty() && model != models.reported {
+                            models.queued = Some(text);
+                            models.requested = model.clone();
+                            send_set_model(&mut stdin, &mut next_id, &mut pending, &session, &model).await?;
+                            continue;
+                        }
+                        send_prompt(&mut stdin, &mut next_id, &mut pending, &session, &text).await?;
                     }
                     Some(PromptCmd::Permission { request_key, option_id }) => {
                         if let Some(pos) = perms.iter().position(|item| item.key == request_key) {
@@ -273,10 +337,99 @@ async fn run_acp(
         }
     }
 
+    if !closed_by_client && (prompt_outstanding(&pending) || !models.ready) {
+        return finish_early(&events, &stderr_log, "The harness exited before answering.").await;
+    }
     if let Some(child) = guard.child.take() {
         stop_child(child).await;
     }
+    let _ = emit_stderr(&events, &stderr_log).await;
     Ok(())
+}
+
+fn prompt_outstanding(pending: &HashMap<i64, &'static str>) -> bool {
+    pending.values().any(|kind| *kind == "prompt")
+}
+
+fn current_model_id(result: &Value) -> String {
+    result
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .or_else(|| result.pointer("/_meta/model/Ok").and_then(Value::as_str))
+        .or_else(|| {
+            result
+                .pointer("/_meta/x.ai/sessionDetail/currentModelId")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+async fn send_set_model(
+    stdin: &mut BufWriter<ChildStdin>,
+    next_id: &mut i64,
+    pending: &mut HashMap<i64, &'static str>,
+    session: &str,
+    model: &str,
+) -> Result<(), String> {
+    let id = *next_id;
+    *next_id += 1;
+    write_msg(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_model",
+            "params": {"sessionId": session, "modelId": model}
+        }),
+    )
+    .await?;
+    pending.insert(id, "session/set_model");
+    Ok(())
+}
+
+async fn send_prompt(
+    stdin: &mut BufWriter<ChildStdin>,
+    next_id: &mut i64,
+    pending: &mut HashMap<i64, &'static str>,
+    session: &str,
+    text: &str,
+) -> Result<(), String> {
+    let id = *next_id;
+    *next_id += 1;
+    write_msg(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": text}]
+            }
+        }),
+    )
+    .await?;
+    pending.insert(id, "prompt");
+    Ok(())
+}
+
+async fn emit_stderr(events: &UnboundedSender<AgentEvent>, log: &StderrLog) -> bool {
+    log.wait_closed().await;
+    let tail = log.snapshot();
+    if tail.is_empty() {
+        return false;
+    }
+    events.send(AgentEvent::Stderr(tail)).is_ok()
+}
+
+async fn finish_early(
+    events: &UnboundedSender<AgentEvent>,
+    log: &StderrLog,
+    message: &str,
+) -> Result<(), String> {
+    let _ = emit_stderr(events, log).await;
+    Err(message.into())
 }
 
 async fn handle_message(
@@ -291,6 +444,7 @@ async fn handle_message(
     tool_started: &mut HashMap<String, Instant>,
     perm_seq: &mut u64,
     perms: &mut Vec<PermWait>,
+    models: &mut ModelSync,
 ) -> Result<Option<String>, String> {
     if let Some(method) = message.get("method").and_then(Value::as_str) {
         if message.get("id").is_some() && !message.get("id").unwrap().is_null() {
@@ -321,9 +475,24 @@ async fn handle_message(
     };
     let kind = pending.remove(&id).unwrap_or("response");
     if let Some(err) = message.get("error") {
+        if kind == "session/set_model" {
+            let _ = events.send(AgentEvent::SessionModel {
+                requested: models.requested.clone(),
+                reported: models.reported.clone(),
+            });
+            if let Some(text) = models.queued.take() {
+                if let Some(session) = session_id.clone() {
+                    send_prompt(stdin, next_id, pending, &session, &text).await?;
+                }
+            } else {
+                models.ready = true;
+                let _ = events.send(AgentEvent::Ready);
+            }
+            return Ok(None);
+        }
         let fatal = matches!(kind, "initialize" | "session/new");
         let text = if is_auth(err) {
-            "This harness requires authentication. Sign in with its own command, then try again. Lumen does not collect API keys.".to_string()
+            AUTH_HINT.to_string()
         } else {
             let detail = err
                 .get("message")
@@ -376,8 +545,39 @@ async fn handle_message(
             if id.is_empty() {
                 return Ok(Some("the harness did not return a session id".into()));
             }
-            *session_id = Some(id);
-            let _ = events.send(AgentEvent::Ready);
+            *session_id = Some(id.clone());
+            models.reported = current_model_id(&result);
+            let want = models.requested.trim();
+            if !want.is_empty() && want != models.reported {
+                send_set_model(stdin, next_id, pending, &id, want).await?;
+            } else {
+                let _ = events.send(AgentEvent::SessionModel {
+                    requested: models.requested.clone(),
+                    reported: models.reported.clone(),
+                });
+                models.ready = true;
+                let _ = events.send(AgentEvent::Ready);
+            }
+        }
+        "session/set_model" => {
+            let reported = current_model_id(&result);
+            if !reported.is_empty() {
+                models.reported = reported;
+            } else if !models.requested.is_empty() {
+                models.reported = models.requested.clone();
+            }
+            let _ = events.send(AgentEvent::SessionModel {
+                requested: models.requested.clone(),
+                reported: models.reported.clone(),
+            });
+            if let Some(text) = models.queued.take() {
+                if let Some(session) = session_id.clone() {
+                    send_prompt(stdin, next_id, pending, &session, &text).await?;
+                }
+            } else {
+                models.ready = true;
+                let _ = events.send(AgentEvent::Ready);
+            }
         }
         "prompt" => {
             let stop = result

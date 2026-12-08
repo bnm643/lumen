@@ -65,6 +65,12 @@ always_approve = true
 # config, not from this file. To pin one of those model keys:
 # command = ["grok", "agent", "--always-approve", "--model", "local", "stdio"]
 command = ["grok", "agent", "--always-approve", "stdio"]
+# Environment for this process only. The table name is the harness id.
+# [harness.grok.env]
+# GROK_HOME = "/path/to/grok-home"
+# Optional argv inserted when the process starts. A trailing "stdio" stays last.
+# Placeholders: {model} {endpoint} {base_url}
+# model_arg = "--model {model}"
 
 [[harnesses]]
 id = "hermes"

@@ -3,6 +3,8 @@
 //! Events shared by every harness and the window.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// Something the user (or the window) asked the running harness to do.
 #[derive(Clone, Debug)]
@@ -53,17 +55,33 @@ pub enum AgentEvent {
     TurnFinished {
         stop_reason: String,
     },
+    /// Last lines of the harness process's stderr for this run.
+    Stderr(String),
+    /// Model the harness reported for the session, after selection.
+    SessionModel {
+        requested: String,
+        reported: String,
+    },
     Exited,
 }
 
 /// Launch parameters copied out of the config file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SessionLaunch {
     pub command: Vec<String>,
-    pub work_dir: std::path::PathBuf,
+    pub work_dir: PathBuf,
     pub always_approve: bool,
     pub system_prompt: Option<String>,
+    /// Environment applied only to this harness process.
+    pub env: BTreeMap<String, String>,
+    pub model: String,
+    pub endpoint_id: String,
+    pub base_url: String,
+    /// Argv template such as `--model {model}`. Empty skips it.
+    pub model_arg: Option<String>,
 }
+
+pub const AUTH_HINT: &str = "This harness needs its own login, or a local model configured in that harness's own settings. Lumen does not collect API keys.";
 
 pub fn truncate(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();

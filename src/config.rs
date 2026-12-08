@@ -5,6 +5,7 @@
 use crate::history::home_dir;
 use crate::redact::redact;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +37,17 @@ pub struct Config {
     pub endpoints: Vec<EndpointConfig>,
     #[serde(default)]
     pub harnesses: Vec<HarnessConfig>,
+    /// `[harness.<id>]` overlays, merged into `harnesses` by id.
+    #[serde(default, rename = "harness")]
+    pub harness_overlay: BTreeMap<String, HarnessOverlay>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct HarnessOverlay {
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub model_arg: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -80,11 +92,35 @@ pub struct HarnessConfig {
     pub always_approve: bool,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// Variables passed to this harness process only.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Argv template appended at spawn. `{model}`, `{endpoint}`, `{base_url}`.
+    #[serde(default)]
+    pub model_arg: Option<String>,
 }
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str(text).map_err(|err| redact(&format!("could not parse config: {err}")))
+        let mut config: Self = toml::from_str(text)
+            .map_err(|err| redact(&format!("could not parse config: {err}")))?;
+        config.apply_overlays();
+        Ok(config)
+    }
+
+    fn apply_overlays(&mut self) {
+        let overlays = std::mem::take(&mut self.harness_overlay);
+        for (id, extra) in overlays {
+            let Some(harness) = self.harnesses.iter_mut().find(|item| item.id == id) else {
+                continue;
+            };
+            for (key, value) in extra.env {
+                harness.env.insert(key, value);
+            }
+            if extra.model_arg.is_some() {
+                harness.model_arg = extra.model_arg;
+            }
+        }
     }
 
     pub fn stats_period(&self) -> std::time::Duration {
@@ -170,7 +206,7 @@ pub fn bearer(endpoint: &EndpointConfig) -> Result<Option<String>, String> {
     }
 }
 
-fn is_env_name(name: &str) -> bool {
+pub fn is_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
@@ -203,5 +239,30 @@ mod tests {
             .command
             .iter()
             .any(|part| part.contains("/path/to/")));
+    }
+
+    #[test]
+    fn harness_env_table_merges_onto_the_matching_id() {
+        let text = r#"
+[[harnesses]]
+id = "grok_build"
+label = "Grok Build"
+kind = "acp"
+command = ["grok", "agent", "stdio"]
+
+[harness.grok_build.env]
+GROK_HOME = "/path/to/grok-home"
+
+[harness.grok_build]
+model_arg = "--model {model}"
+"#;
+        let config = Config::parse(text).unwrap();
+        assert!(config.harness_overlay.is_empty());
+        let harness = &config.harnesses[0];
+        assert_eq!(
+            harness.env.get("GROK_HOME").map(String::as_str),
+            Some("/path/to/grok-home")
+        );
+        assert_eq!(harness.model_arg.as_deref(), Some("--model {model}"));
     }
 }

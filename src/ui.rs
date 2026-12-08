@@ -6,7 +6,7 @@
 use crate::config::{self, Config, EndpointConfig, HarnessConfig};
 use crate::events::{AgentEvent, PermissionOption, PromptCmd, SessionLaunch};
 use crate::history::{self, history_label};
-use crate::server::{self, Probe};
+use crate::server::{self, LocalGate, Probe, LOCAL_SERVER_DOWN};
 use cosmic::app::{Settings, Task};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{Alignment, Length, Size, Subscription};
@@ -99,6 +99,9 @@ struct Exchange {
     harness: String,
     user: String,
     assistant: String,
+    error: String,
+    stderr: String,
+    stderr_open: bool,
 }
 
 struct ToolRow {
@@ -156,6 +159,10 @@ struct App {
     pending_user: Option<String>,
     pending_harness: String,
     pending_prompt: Option<String>,
+    stderr_tail: String,
+    run_failed: bool,
+    hold_for_server: bool,
+    session_model_line: String,
     live_reply: String,
     reasoning: String,
     reasoning_open: bool,
@@ -212,6 +219,8 @@ enum Message {
     ToggleBanner,
     DismissModels,
     ToggleModels,
+    ToggleStderr(usize),
+    HealthWait(Result<(), String>),
     Agent { gen: u64, event: Option<AgentEvent> },
     PermissionChosen(u64, String),
 }
@@ -280,6 +289,10 @@ impl Application for App {
             pending_user: None,
             pending_harness: String::new(),
             pending_prompt: None,
+            stderr_tail: String::new(),
+            run_failed: false,
+            hold_for_server: false,
+            session_model_line: String::new(),
             live_reply: String::new(),
             reasoning: String::new(),
             reasoning_open: true,
@@ -445,6 +458,40 @@ impl Application for App {
                 self.models_error_expanded = !self.models_error_expanded;
                 cosmic::task::none()
             }
+            Message::ToggleStderr(index) => {
+                if let Some(exchange) = self.exchanges.get_mut(index) {
+                    exchange.stderr_open = !exchange.stderr_open;
+                }
+                cosmic::task::none()
+            }
+            Message::HealthWait(result) => {
+                if !self.hold_for_server {
+                    return cosmic::task::none();
+                }
+                self.hold_for_server = false;
+                match result {
+                    Ok(()) => {
+                        if self.server_owned {
+                            self.server_status = "running".into();
+                        } else {
+                            self.external_up = true;
+                        }
+                        let text = self.pending_prompt.clone().unwrap_or_default();
+                        if self.cmd_tx.is_none() {
+                            self.start_harness()
+                        } else {
+                            self.pending_prompt = None;
+                            self.dispatch_user(text);
+                            cosmic::task::none()
+                        }
+                    }
+                    Err(err) => {
+                        self.fail_turn(&err);
+                        self.set_banner(err);
+                        cosmic::task::none()
+                    }
+                }
+            }
             Message::StartServer => self.start_server(),
             Message::StopServer => self.spawn_stop(),
             Message::ServerStopped => {
@@ -605,6 +652,9 @@ fn ready() -> bool {
 ```
 "
             .into(),
+            error: String::new(),
+            stderr: String::new(),
+            stderr_open: false,
         });
         self.reasoning = "\
 The notes file is the source for this update. Read it first, then summarize the open item. Do not invent owners or dates."
@@ -732,6 +782,8 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.clear_banner();
         self.permission = None;
         self.turn_active = true;
+        self.run_failed = false;
+        self.stderr_tail.clear();
         self.live_reply.clear();
         self.reasoning.clear();
         self.pending_user = Some(text.clone());
@@ -745,6 +797,23 @@ The notes file is the source for this update. Read it first, then summarize the 
             "harness": self.pending_harness,
             "text": text,
         }));
+        if !self.demo {
+            match self.local_gate() {
+                LocalGate::NotRunning => {
+                    self.fail_turn(LOCAL_SERVER_DOWN);
+                    self.set_banner(LOCAL_SERVER_DOWN);
+                    return cosmic::task::none();
+                }
+                LocalGate::WaitForHealth => {
+                    self.hold_for_server = true;
+                    self.pending_prompt = Some(text);
+                    self.harness_status = "Starting local server".into();
+                    let _ = self.start_server();
+                    return self.wait_for_local_server();
+                }
+                LocalGate::Send => {}
+            }
+        }
         if self.cmd_tx.is_none() {
             self.pending_prompt = Some(text);
             self.start_harness()
@@ -752,6 +821,43 @@ The notes file is the source for this update. Read it first, then summarize the 
             self.dispatch_user(text);
             cosmic::task::none()
         }
+    }
+
+    fn local_gate(&self) -> LocalGate {
+        let Some(endpoint) = self.selected_endpoint() else {
+            return LocalGate::Send;
+        };
+        let selected_is_local = endpoint.id == self.config.server.endpoint;
+        let healthy = self.external_up || (self.server_owned && self.server_status == "running");
+        let launchable = self.can_start()
+            && !self
+                .config
+                .server
+                .command
+                .iter()
+                .any(|part| part.contains("/path/to/"));
+        server::local_send_gate(
+            selected_is_local,
+            healthy,
+            self.server_owned && !healthy,
+            launchable,
+        )
+    }
+
+    fn wait_for_local_server(&self) -> Task<Message> {
+        let Some(endpoint) = self.server_endpoint().cloned() else {
+            return cosmic::task::future(async {
+                Message::HealthWait(Err(LOCAL_SERVER_DOWN.into()))
+            });
+        };
+        cosmic::task::future(async move {
+            match server::wait_for_health(&endpoint.base_url, std::time::Duration::from_secs(20))
+                .await
+            {
+                Ok(()) => Message::HealthWait(Ok(())),
+                Err(err) => Message::HealthWait(Err(err)),
+            }
+        })
     }
 
     fn dispatch_user(&mut self, text: String) {
@@ -808,6 +914,7 @@ The notes file is the source for this update. Read it first, then summarize the 
 
     fn launch_for_active(&self) -> SessionLaunch {
         let harness = self.active_harness();
+        let endpoint = self.selected_endpoint();
         SessionLaunch {
             command: harness
                 .map(|harness| harness.command.clone())
@@ -817,6 +924,19 @@ The notes file is the source for this update. Read it first, then summarize the 
                 .map(|harness| harness.always_approve)
                 .unwrap_or(true),
             system_prompt: harness.and_then(|harness| harness.system_prompt.clone()),
+            env: harness
+                .map(|harness| harness.env.clone())
+                .unwrap_or_default(),
+            model: self.selected_model(),
+            endpoint_id: endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.id.clone())
+                .unwrap_or_default(),
+            base_url: endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.base_url.clone())
+                .unwrap_or_default(),
+            model_arg: harness.and_then(|harness| harness.model_arg.clone()),
         }
     }
 
@@ -870,15 +990,43 @@ The notes file is the source for this update. Read it first, then summarize the 
                 false
             }
             AgentEvent::Error(text) => {
-                self.set_banner(crate::redact::redact(&text));
-                self.turn_active = false;
-                let startup = self.pending_prompt.take().is_some();
+                let text = crate::redact::redact(&text);
+                self.set_banner(text.clone());
+                let startup = self.pending_prompt.is_some();
+                if self.pending_user.is_some() || self.turn_active {
+                    self.fail_turn(&text);
+                }
                 if startup {
                     self.stop_harness();
                     true
                 } else {
                     false
                 }
+            }
+            AgentEvent::Stderr(text) => {
+                self.stderr_tail = text;
+                if self.run_failed {
+                    if let Some(last) = self.exchanges.last_mut() {
+                        if last.stderr.is_empty() {
+                            last.stderr = self.stderr_tail.clone();
+                            last.stderr_open = self.stderr_tail.lines().count() <= 12;
+                        }
+                    }
+                }
+                false
+            }
+            AgentEvent::SessionModel {
+                requested,
+                reported,
+            } => {
+                self.session_model_line = if reported.is_empty() {
+                    String::new()
+                } else if !requested.is_empty() && requested != reported {
+                    format!("Harness model: {reported} (asked for {requested})")
+                } else {
+                    format!("Harness model: {reported}")
+                };
+                false
             }
             AgentEvent::ReasoningDelta(text) => {
                 push_capped(&mut self.reasoning, &text);
@@ -924,9 +1072,12 @@ The notes file is the source for this update. Read it first, then summarize the 
                 false
             }
             AgentEvent::Exited => {
-                self.turn_active = false;
                 self.cmd_tx = None;
-                if self.harness_status != "Sample session" {
+                if self.pending_user.is_some() && !self.run_failed {
+                    self.fail_turn("The harness exited before answering.");
+                }
+                self.turn_active = false;
+                if !self.run_failed && self.harness_status != "Sample session" {
                     self.harness_status = "Stopped".into();
                 }
                 true
@@ -987,12 +1138,54 @@ The notes file is the source for this update. Read it first, then summarize the 
                 harness: self.pending_harness.clone(),
                 user,
                 assistant: std::mem::take(&mut self.live_reply),
+                error: String::new(),
+                stderr: String::new(),
+                stderr_open: false,
             });
         }
+        self.run_failed = false;
         self.commit_turn_history();
-        if self.config.auto_stop_server && self.server_owned {
+        if server::should_auto_stop(self.config.auto_stop_server, self.server_owned, stop_reason) {
             self.stop_server_queued = true;
         }
+    }
+
+    fn fail_turn(&mut self, message: &str) {
+        self.turn_active = false;
+        self.run_failed = true;
+        self.reasoning_open = false;
+        self.hold_for_server = false;
+        self.pending_prompt = None;
+        self.harness_status = "Error".into();
+        let user = self.pending_user.take().unwrap_or_default();
+        let assistant = std::mem::take(&mut self.live_reply);
+        if !user.is_empty() || !message.is_empty() {
+            self.exchanges.push(Exchange {
+                harness: if self.pending_harness.is_empty() {
+                    "Lumen".into()
+                } else {
+                    self.pending_harness.clone()
+                },
+                user,
+                assistant: assistant.clone(),
+                error: message.to_string(),
+                stderr: self.stderr_tail.clone(),
+                stderr_open: self.stderr_tail.lines().count() <= 12,
+            });
+        }
+        if !assistant.is_empty() {
+            self.append_history(&serde_json::json!({
+                "ts": history::utc_iso(),
+                "role": "assistant",
+                "text": assistant,
+            }));
+        }
+        self.append_history(&serde_json::json!({
+            "ts": history::utc_iso(),
+            "role": "error",
+            "text": message,
+            "stderr": self.stderr_tail,
+        }));
     }
 
     fn commit_turn_history(&mut self) {
@@ -1195,13 +1388,21 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .push(self.server_row(false)),
             );
         }
-        column
-            .push(
-                widget::text::caption(&self.model_status)
+        column = column.push(
+            widget::text::caption(&self.model_status)
+                .width(Length::Fill)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+        );
+        if !self.session_model_line.is_empty() {
+            column = column.push(
+                widget::text::caption(&self.session_model_line)
                     .width(Length::Fill)
                     .wrapping(Wrapping::None)
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
-            )
+            );
+        }
+        column
             .push(
                 widget::checkbox(self.config.auto_stop_server)
                     .label("Stop the local server when a run finishes")
@@ -1326,10 +1527,18 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .into(),
             );
         }
-        for exchange in &self.exchanges {
+        for (index, exchange) in self.exchanges.iter().enumerate() {
             children.push(user_bubble(&exchange.harness, &exchange.user));
             if !exchange.assistant.is_empty() {
                 children.push(markdown_view(&exchange.assistant));
+            }
+            if !exchange.error.is_empty() || !exchange.stderr.is_empty() {
+                children.push(error_block(
+                    &exchange.error,
+                    &exchange.stderr,
+                    exchange.stderr_open,
+                    Message::ToggleStderr(index),
+                ));
             }
         }
         if let Some(user) = &self.pending_user {
@@ -1709,6 +1918,46 @@ fn panel_caps(window_height: f32) -> (f32, f32) {
     } else {
         (160.0, 120.0)
     }
+}
+
+fn error_block<'a>(
+    error: &'a str,
+    stderr: &'a str,
+    open: bool,
+    toggle: Message,
+) -> Element<'a, Message> {
+    let mut column = widget::Column::new()
+        .spacing(cosmic::theme::spacing().space_xxs)
+        .width(Length::Fill);
+    if !error.is_empty() {
+        column = column.push(
+            widget::container(widget::text::body(error).width(Length::Fill))
+                .class(cosmic::theme::style::Container::Card)
+                .padding(cosmic::theme::spacing().space_s)
+                .width(Length::Fill),
+        );
+    }
+    if !stderr.is_empty() {
+        let label = if open {
+            "Hide harness output"
+        } else {
+            "Show harness output"
+        };
+        column = column.push(widget::button::standard(label).on_press(toggle));
+        if open {
+            column = column.push(
+                widget::container(
+                    widget::scrollable(widget::text::monotext(stderr).width(Length::Fill))
+                        .height(Length::Fixed(120.0))
+                        .width(Length::Fill),
+                )
+                .class(cosmic::theme::style::Container::Card)
+                .padding(cosmic::theme::spacing().space_s)
+                .width(Length::Fill),
+            );
+        }
+    }
+    column.into()
 }
 
 fn notice_banner<'a>(

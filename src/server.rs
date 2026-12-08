@@ -77,6 +77,53 @@ fn signal_group(child: &Child, term: bool) {
     }
 }
 
+/// Whether a send should talk to the harness, wait for the local server, or stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalGate {
+    Send,
+    WaitForHealth,
+    NotRunning,
+}
+
+pub fn local_send_gate(
+    selected_is_local: bool,
+    healthy: bool,
+    owned_and_starting: bool,
+    can_start: bool,
+) -> LocalGate {
+    if !selected_is_local || healthy {
+        LocalGate::Send
+    } else if owned_and_starting || can_start {
+        LocalGate::WaitForHealth
+    } else {
+        LocalGate::NotRunning
+    }
+}
+
+pub fn should_auto_stop(enabled: bool, server_owned: bool, stop_reason: &str) -> bool {
+    enabled && server_owned && completed_stop(stop_reason)
+}
+
+fn completed_stop(stop_reason: &str) -> bool {
+    matches!(stop_reason, "end_turn" | "end" | "stop" | "completed")
+}
+
+pub const LOCAL_SERVER_DOWN: &str = "Local server not running";
+
+/// Poll `/health` until it succeeds or `timeout` elapses.
+pub async fn wait_for_health(base_url: &str, timeout: Duration) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    loop {
+        if probe(base_url, false).await.health_ok {
+            return Ok(());
+        }
+        if started.elapsed() >= timeout {
+            return Err(LOCAL_SERVER_DOWN.into());
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
 pub async fn probe(base_url: &str, query_vram_now: bool) -> Probe {
     let Ok(root) = origin(base_url) else {
         return Probe::default();
@@ -187,7 +234,13 @@ fn query_vram() -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_nvidia_csv, parse_predicted_total};
+    use super::{
+        local_send_gate, parse_nvidia_csv, parse_predicted_total, should_auto_stop,
+        wait_for_health, LocalGate, LOCAL_SERVER_DOWN,
+    };
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn parses_llama_metrics_counter() {
@@ -207,5 +260,63 @@ llamacpp:tokens_predicted_total 1520
     fn picks_the_largest_reported_gpu() {
         let text = "512, 2048\n8192, 12288\n";
         assert_eq!(parse_nvidia_csv(text), Some((8192, 12288)));
+    }
+
+    #[test]
+    fn auto_stop_follows_a_finished_turn_only() {
+        assert!(should_auto_stop(true, true, "end_turn"));
+        assert!(!should_auto_stop(true, true, "error"));
+        assert!(!should_auto_stop(true, true, "cancelled"));
+        assert!(!should_auto_stop(true, true, "crash"));
+        assert!(!should_auto_stop(false, true, "end_turn"));
+        assert!(!should_auto_stop(true, false, "end_turn"));
+    }
+
+    #[test]
+    fn local_gate_starts_or_refuses_before_the_harness() {
+        assert_eq!(
+            local_send_gate(true, false, false, true),
+            LocalGate::WaitForHealth
+        );
+        assert_eq!(
+            local_send_gate(true, false, true, false),
+            LocalGate::WaitForHealth
+        );
+        assert_eq!(
+            local_send_gate(true, false, false, false),
+            LocalGate::NotRunning
+        );
+        assert_eq!(local_send_gate(true, true, false, false), LocalGate::Send);
+        assert_eq!(local_send_gate(false, false, false, false), LocalGate::Send);
+    }
+
+    #[tokio::test]
+    async fn health_wait_uses_a_fake_endpoint_and_fails_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = "{\"status\":\"ok\"}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        let url = format!("http://127.0.0.1:{port}/v1");
+        wait_for_health(&url, Duration::from_secs(3)).await.unwrap();
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let err = wait_for_health(
+            &format!("http://127.0.0.1:{closed_port}/v1"),
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, LOCAL_SERVER_DOWN);
     }
 }

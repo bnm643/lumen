@@ -8,9 +8,19 @@ use std::thread;
 use std::time::Duration;
 
 fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_default();
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = io::stdout();
+    if mode == "exit" {
+        exit_before_answer(&mut reader, &mut stdout);
+        return;
+    }
+    if mode == "auth" {
+        auth_error(&mut reader, &mut stdout);
+        return;
+    }
+    let mut selected = String::new();
     loop {
         let Some(message) = read_message(&mut reader) else {
             break;
@@ -31,10 +41,56 @@ fn main() {
                 );
             }
             "session/new" => {
-                respond(&mut stdout, &id, json!({"sessionId": "sess-demo"}));
+                respond(
+                    &mut stdout,
+                    &id,
+                    json!({
+                        "sessionId": "sess-demo",
+                        "models": {"currentModelId": "catalog-default"}
+                    }),
+                );
+            }
+            "session/set_model" => {
+                selected = message
+                    .pointer("/params/modelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                respond(
+                    &mut stdout,
+                    &id,
+                    json!({"_meta": {"model": {"Ok": selected}}}),
+                );
             }
             "session/prompt" => {
-                script(&mut reader, &mut stdout, &id);
+                if mode == "env" {
+                    let home = std::env::var("GROK_HOME").unwrap_or_default();
+                    notify(
+                        &mut stdout,
+                        json!({
+                            "sessionId": "sess-demo",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": home}
+                            }
+                        }),
+                    );
+                    respond(&mut stdout, &id, json!({"stopReason": "end_turn"}));
+                } else if mode == "model" {
+                    notify(
+                        &mut stdout,
+                        json!({
+                            "sessionId": "sess-demo",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": selected}
+                            }
+                        }),
+                    );
+                    respond(&mut stdout, &id, json!({"stopReason": "end_turn"}));
+                } else {
+                    script(&mut reader, &mut stdout, &id);
+                }
             }
             "session/cancel" => {}
             _ => {
@@ -49,6 +105,64 @@ fn main() {
                     );
                 }
             }
+        }
+    }
+}
+
+fn exit_before_answer(reader: &mut impl BufRead, stdout: &mut impl Write) {
+    while let Some(message) = read_message(reader) {
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = message.get("id").cloned();
+        match method {
+            "initialize" => respond(
+                stdout,
+                &id,
+                json!({"protocolVersion": 1, "agentCapabilities": {}}),
+            ),
+            "session/new" => respond(stdout, &id, json!({"sessionId": "sess-demo"})),
+            "session/prompt" => {
+                for line in [
+                    "harness failed: line one",
+                    "harness failed: line two",
+                    "harness failed: line three",
+                ] {
+                    let _ = writeln!(io::stderr(), "{line}");
+                }
+                let _ = io::stderr().flush();
+                std::process::exit(1);
+            }
+            "session/set_model" => write_line(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": "session/set_model is not supported"}
+                }),
+            ),
+            _ => {}
+        }
+    }
+}
+
+fn auth_error(reader: &mut impl BufRead, stdout: &mut impl Write) {
+    while let Some(message) = read_message(reader) {
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = message.get("id").cloned();
+        match method {
+            "initialize" => respond(
+                stdout,
+                &id,
+                json!({"protocolVersion": 1, "agentCapabilities": {}}),
+            ),
+            "session/new" => write_line(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32000, "message": "Authentication required"}
+                }),
+            ),
+            _ => {}
         }
     }
 }
