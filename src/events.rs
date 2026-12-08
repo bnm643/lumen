@@ -72,7 +72,11 @@ pub enum AgentEvent {
     NativeModels {
         models: Vec<(String, String)>,
     },
-    Exited,
+    /// The harness process ended. `None` means the stdio pipe closed
+    /// before a wait status was available.
+    Exited {
+        code: Option<i32>,
+    },
 }
 
 /// Launch parameters copied out of the config file.

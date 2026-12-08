@@ -106,10 +106,12 @@ pub async fn collect_one_turn(
     }) {
         return Err(message.clone());
     }
-    if events
-        .iter()
-        .any(|event| matches!(event, AgentEvent::TurnFinished { .. } | AgentEvent::Exited))
-    {
+    if events.iter().any(|event| {
+        matches!(
+            event,
+            AgentEvent::TurnFinished { .. } | AgentEvent::Exited { .. }
+        )
+    }) {
         return Ok(events);
     }
     Err("timed out waiting for the agent".into())
@@ -139,7 +141,10 @@ pub async fn drive_turn(launch: SessionLaunch, prompt: &str) -> Vec<AgentEvent> 
             Ok(Some(event)) => event,
             _ => break,
         };
-        let stop = matches!(event, AgentEvent::Exited | AgentEvent::TurnFinished { .. });
+        let stop = matches!(
+            event,
+            AgentEvent::Exited { .. } | AgentEvent::TurnFinished { .. }
+        );
         let ready = matches!(event, AgentEvent::Ready);
         let failed = matches!(event, AgentEvent::Error(_));
         events.push(event);
@@ -161,7 +166,7 @@ pub async fn drive_turn(launch: SessionLaunch, prompt: &str) -> Vec<AgentEvent> 
             let _ = cmd_tx.send(PromptCmd::Shutdown);
             let _ = tokio::time::timeout(Duration::from_millis(500), async {
                 while let Some(event) = ev_rx.recv().await {
-                    let done = matches!(event, AgentEvent::Exited);
+                    let done = matches!(event, AgentEvent::Exited { .. });
                     events.push(event);
                     if done {
                         break;
@@ -182,7 +187,7 @@ async fn run_acp(
     launch: SessionLaunch,
     mut cmds: UnboundedReceiver<PromptCmd>,
     events: UnboundedSender<AgentEvent>,
-) -> Result<(), String> {
+) -> Result<Option<i32>, String> {
     let remote = !launch.remote_host.is_empty();
     if launch.command.is_empty() {
         return Err(if remote {
@@ -335,7 +340,16 @@ async fn run_acp(
                             &mut perms,
                             &mut models,
                         ).await? {
-                            return finish_early(&events, &stderr_log, &err).await;
+                            let message = match finish_early(&events, &stderr_log, &err).await {
+                                Err(message) => message,
+                                Ok(()) => err,
+                            };
+                            let _ = events.send(AgentEvent::Error(crate::redact::redact(&message)));
+                            let code = match guard.child.take() {
+                                Some(child) => reap(child).await,
+                                None => None,
+                            };
+                            return Ok(code);
                         }
                     }
                 }
@@ -406,14 +420,28 @@ async fn run_acp(
         }
     }
 
-    if !closed_by_client && (prompt_outstanding(&pending) || !models.ready) {
-        return finish_early(&events, &stderr_log, "The harness exited before answering.").await;
-    }
-    if let Some(child) = guard.child.take() {
-        stop_child(child).await;
-    }
+    let unexpected = !closed_by_client && (prompt_outstanding(&pending) || !models.ready);
+    let code = match guard.child.take() {
+        Some(child) => reap(child).await,
+        None => None,
+    };
     let _ = emit_stderr(&events, &stderr_log).await;
-    Ok(())
+    if unexpected {
+        let message = crate::launch::explain_ssh(&stderr_log.snapshot())
+            .unwrap_or_else(|| "The harness exited before answering.".into());
+        let _ = events.send(AgentEvent::Error(crate::redact::redact(&message)));
+    }
+    Ok(code)
+}
+
+async fn reap(mut child: tokio::process::Child) -> Option<i32> {
+    match tokio::time::timeout(std::time::Duration::from_millis(400), child.wait()).await {
+        Ok(Ok(status)) => status.code(),
+        _ => {
+            stop_child(child).await;
+            None
+        }
+    }
 }
 
 fn prompt_outstanding(pending: &HashMap<i64, &'static str>) -> bool {

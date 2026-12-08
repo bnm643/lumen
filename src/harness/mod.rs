@@ -91,13 +91,17 @@ pub fn load(kind: &str) -> Result<Box<dyn HarnessDriver>, String> {
 
 pub(crate) fn spawn_driver<F>(events: UnboundedSender<AgentEvent>, work: F)
 where
-    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    F: std::future::Future<Output = Result<Option<i32>, String>> + Send + 'static,
 {
     tokio::spawn(async move {
-        if let Err(err) = work.await {
-            let _ = events.send(AgentEvent::Error(crate::redact::redact(&err)));
-        }
-        let _ = events.send(AgentEvent::Exited);
+        let code = match work.await {
+            Ok(code) => code,
+            Err(err) => {
+                let _ = events.send(AgentEvent::Error(crate::redact::redact(&err)));
+                None
+            }
+        };
+        let _ = events.send(AgentEvent::Exited { code });
     });
 }
 

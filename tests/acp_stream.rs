@@ -104,6 +104,42 @@ async fn harness_exit_before_an_answer_keeps_the_stderr_tail() {
     assert!(stderr.contains("line one"));
     assert!(stderr.contains("line three"));
     assert!(!stderr.contains("Stopped"));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Exited { code: Some(1) })),
+        "events: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn two_fake_acp_sessions_run_at_once() {
+    let launch = || SessionLaunch {
+        command: vec![env!("CARGO_BIN_EXE_fake_acp").to_string()],
+        work_dir: std::env::temp_dir(),
+        always_approve: true,
+        ..SessionLaunch::default()
+    };
+    let (left, right) = tokio::join!(
+        drive_turn(launch(), "Read the notes."),
+        drive_turn(launch(), "Read the notes."),
+    );
+    for events in [&left, &right] {
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnFinished { .. })),
+            "events: {events:?}"
+        );
+        let reply: String = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::MessageDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(reply.contains("Notes loaded"), "events: {events:?}");
+    }
 }
 
 #[tokio::test]

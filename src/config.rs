@@ -30,6 +30,9 @@ pub struct Config {
     pub work_dir: String,
     #[serde(default = "default_true")]
     pub auto_stop_server: bool,
+    /// Stop a harness that has been idle for this many minutes. 0 leaves it running.
+    #[serde(default)]
+    pub idle_stop_minutes: u64,
     #[serde(default = "default_interval")]
     pub stats_interval_ms: u64,
     #[serde(default)]
@@ -282,19 +285,47 @@ pub fn save(dir: &Path, config: &Config) -> Result<(), String> {
     fs::write(dir.join("config.toml"), text).map_err(|err| err.to_string())
 }
 
-pub fn write_auto_stop(dir: &Path, value: bool) -> Result<(), String> {
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct StateFile {
+    #[serde(default)]
+    auto_stop_server: Option<bool>,
+    #[serde(default)]
+    last_folder: String,
+    #[serde(default)]
+    recent_folders: Vec<String>,
+}
+
+fn read_state(dir: &Path) -> StateFile {
+    let text = fs::read_to_string(dir.join("state.toml")).unwrap_or_default();
+    toml::from_str(&text).unwrap_or_default()
+}
+
+fn write_state(dir: &Path, state: &StateFile) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-    fs::write(
-        dir.join("state.toml"),
-        format!("auto_stop_server = {value}\n"),
-    )
-    .map_err(|err| err.to_string())
+    let text = toml::to_string_pretty(state).map_err(|err| err.to_string())?;
+    fs::write(dir.join("state.toml"), text).map_err(|err| err.to_string())
+}
+
+pub fn write_auto_stop(dir: &Path, value: bool) -> Result<(), String> {
+    let mut state = read_state(dir);
+    state.auto_stop_server = Some(value);
+    write_state(dir, &state)
+}
+
+pub fn read_folders(dir: &Path) -> (String, Vec<String>) {
+    let state = read_state(dir);
+    (state.last_folder, state.recent_folders)
+}
+
+pub fn write_folders(dir: &Path, last: &str, recent: &[String]) -> Result<(), String> {
+    let mut state = read_state(dir);
+    state.last_folder = last.to_string();
+    state.recent_folders = recent.to_vec();
+    write_state(dir, &state)
 }
 
 fn read_auto_stop_override(dir: &Path) -> Option<bool> {
-    let text = fs::read_to_string(dir.join("state.toml")).ok()?;
-    let value: toml::Value = toml::from_str(&text).ok()?;
-    value.get("auto_stop_server").and_then(toml::Value::as_bool)
+    read_state(dir).auto_stop_server
 }
 
 pub fn resolve_work_dir(config: &Config) -> PathBuf {
@@ -406,6 +437,7 @@ mod tests {
         assert!(!lower.contains("api_key ="));
         let config = Config::parse(text).unwrap();
         assert!(config.auto_stop_server);
+        assert_eq!(config.idle_stop_minutes, 0);
         assert_eq!(config.endpoints[0].id, "inkling");
         assert_eq!(config.endpoints[0].base_url, "http://127.0.0.1:8080/v1");
         assert!(config.endpoints.iter().any(|item| item.id == "ollama"));

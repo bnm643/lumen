@@ -723,6 +723,32 @@ pub fn detach_stop(argv: Vec<String>) {
         });
 }
 
+/// Confirm a remote directory exists. `test -d` runs over the same BatchMode ssh.
+pub fn ssh_test_dir(host: &str, path: &str) -> Result<Vec<String>, String> {
+    if !ssh_host_ok(host) {
+        return Err("ssh host must be a hostname, not a password".into());
+    }
+    if !crate::session::folder_path_ok(path) {
+        return Err("folder must be an absolute path".into());
+    }
+    let mut argv = ssh_base(host);
+    argv.extend(["test".into(), "-d".into(), "--".into(), path.trim().into()]);
+    Ok(argv)
+}
+
+/// `ssh host -- test -d -- path`. Ok when the remote directory exists.
+pub async fn ssh_dir_exists(host: &str, path: &str) -> Result<(), String> {
+    let argv = ssh_test_dir(host, path)?;
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    let output = cmd.output().await.map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("No folder {path} on {host}"))
+    }
+}
+
 /// Stop argv. Signals only the remote program name (`pkill -x`), not a shell.
 pub fn ssh_stop(host: &str, remote: &[String]) -> Result<Vec<String>, String> {
     if !ssh_host_ok(host) {
@@ -748,7 +774,7 @@ pub fn ssh_stop(host: &str, remote: &[String]) -> Result<Vec<String>, String> {
 mod tests {
     use super::{
         adopt_command, build_command, classify_ssh_error, normalize_ot, parse_command_settings,
-        ssh_start, ssh_stdio, ssh_stop, vram_hot, LaunchSettings, RequestParams,
+        ssh_start, ssh_stdio, ssh_stop, ssh_test_dir, vram_hot, LaunchSettings, RequestParams,
     };
 
     #[test]
@@ -858,6 +884,14 @@ mod tests {
             part[0] == "pkill" && part[1] == "-TERM" && part[2] == "-x" && part[3] == "llama-server"
         }));
         assert!(ssh_start("bad host", &["llama-server".into()]).is_err());
+        let probe = ssh_test_dir("user@gpu-box.example", "/home/user/work").unwrap();
+        assert!(probe.iter().any(|token| token == "BatchMode=yes"));
+        assert!(probe
+            .windows(2)
+            .any(|pair| pair[0] == "test" && pair[1] == "-d"));
+        assert!(probe.iter().any(|token| token == "/home/user/work"));
+        assert!(ssh_test_dir("user@gpu-box.example", "relative").is_err());
+        assert!(ssh_test_dir("user@gpu-box.example", "$HOME/work").is_err());
     }
 
     #[test]

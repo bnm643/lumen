@@ -13,6 +13,7 @@ pub mod models;
 pub mod openai;
 pub mod redact;
 pub mod server;
+pub mod session;
 
 #[cfg(feature = "gui")]
 mod ui;

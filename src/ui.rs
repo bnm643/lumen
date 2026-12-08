@@ -109,6 +109,9 @@ struct Exchange {
     /// "12 in, 4 out" when the provider reported usage. Empty otherwise.
     #[serde(default)]
     usage: String,
+    /// Set when a turn ends with no assistant text and no tool result.
+    #[serde(default)]
+    notice: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,6 +146,9 @@ struct Thread {
     /// Machine id. Empty means this computer.
     #[serde(default)]
     machine: String,
+    /// Absolute working folder passed as the ACP session cwd.
+    #[serde(default)]
+    folder: String,
     /// Hidden from the main list. The thread file still has it.
     #[serde(default)]
     archived: bool,
@@ -162,6 +168,39 @@ struct PermissionUi {
     key: u64,
     title: String,
     options: Vec<PermissionOption>,
+}
+
+struct FolderPick {
+    text: String,
+    error: String,
+}
+
+/// A harness that is not the one on screen. The process stays up.
+struct Parked {
+    cmd_tx: Option<mpsc::UnboundedSender<PromptCmd>>,
+    events: Option<Arc<Mutex<mpsc::UnboundedReceiver<AgentEvent>>>>,
+    starter: Option<Arc<Mutex<Option<StartPack>>>>,
+    gen: u64,
+    turn_active: bool,
+    harness_status: String,
+    run_error: String,
+    run_failed: bool,
+    pending_user: Option<String>,
+    pending_harness: String,
+    pending_prompt: Option<String>,
+    stderr_tail: String,
+    live_reply: String,
+    permission: Option<PermissionUi>,
+    usage_line: String,
+    session_machine: String,
+    exit_code: Option<i32>,
+    exit_status: Option<crate::session::RunStatus>,
+    stopped_by_user: bool,
+    started: Option<Instant>,
+    last_active: Instant,
+    attention: bool,
+    empty_reply: bool,
+    tail: String,
 }
 
 struct StartPack {
@@ -286,6 +325,17 @@ struct App {
     preset_name: String,
     restart_armed: bool,
     relaunch: Option<Vec<String>>,
+    parked: std::collections::HashMap<u64, Parked>,
+    show_overview: bool,
+    folder_pick: Option<FolderPick>,
+    exit_code: Option<i32>,
+    exit_status: Option<crate::session::RunStatus>,
+    stopped_by_user: bool,
+    started: Option<Instant>,
+    last_active: Instant,
+    empty_reply: bool,
+    recent_folders: Vec<String>,
+    last_folder: String,
 }
 
 #[derive(Clone, Debug)]
@@ -313,9 +363,22 @@ enum Message {
     ToggleStderr(usize),
     HealthWait(Result<(), String>),
     Agent {
+        id: u64,
         gen: u64,
         event: Option<AgentEvent>,
     },
+    ToggleOverview,
+    RestartHarness,
+    FolderText(String),
+    FolderChecked {
+        path: String,
+        result: Result<(), String>,
+    },
+    ConfirmFolder,
+    ChooseFolder,
+    FolderDialog(Option<String>),
+    CancelFolder,
+    PickRecent(String),
     PermissionChosen(u64, String),
     NewThread,
     OpenThread(u64),
@@ -367,6 +430,35 @@ enum Message {
         started: bool,
         result: Result<(), String>,
     },
+}
+
+fn blank_parked() -> Parked {
+    Parked {
+        cmd_tx: None,
+        events: None,
+        starter: None,
+        gen: 0,
+        turn_active: false,
+        harness_status: "Idle".into(),
+        run_error: String::new(),
+        run_failed: false,
+        pending_user: None,
+        pending_harness: String::new(),
+        pending_prompt: None,
+        stderr_tail: String::new(),
+        live_reply: String::new(),
+        permission: None,
+        usage_line: String::new(),
+        session_machine: String::new(),
+        exit_code: None,
+        exit_status: None,
+        stopped_by_user: false,
+        started: None,
+        last_active: Instant::now(),
+        attention: false,
+        empty_reply: false,
+        tail: String::new(),
+    }
 }
 
 impl Application for App {
@@ -513,7 +605,36 @@ impl Application for App {
             preset_name: String::new(),
             restart_armed: false,
             relaunch: None,
+            parked: std::collections::HashMap::new(),
+            show_overview: false,
+            folder_pick: None,
+            exit_code: None,
+            exit_status: None,
+            stopped_by_user: false,
+            started: None,
+            last_active: Instant::now(),
+            empty_reply: false,
+            recent_folders: Vec::new(),
+            last_folder: String::new(),
         };
+        if !app.demo {
+            let (last, recent) = config::read_folders(&app.config_dir);
+            app.last_folder = last;
+            app.recent_folders = recent
+                .into_iter()
+                .filter(|path| crate::session::folder_path_ok(path))
+                .collect();
+            if let Some(suggestion) =
+                crate::session::default_folder(&app.config.work_dir, &app.recent_folders)
+            {
+                if crate::session::folder_path_ok(suggestion)
+                    && !app.recent_folders.iter().any(|path| path == suggestion)
+                    && suggestion != app.last_folder
+                {
+                    app.recent_folders.push(suggestion.to_string());
+                }
+            }
+        }
         app.models_by_endpoint = app
             .config
             .endpoints
@@ -556,7 +677,17 @@ impl Application for App {
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
-        Vec::new()
+        let waiting = self.attention_count();
+        let label = if self.show_overview {
+            "Conversation".to_string()
+        } else if waiting == 0 {
+            "Overview".to_string()
+        } else {
+            format!("Overview ({waiting})")
+        };
+        vec![widget::button::standard(label)
+            .on_press(Message::ToggleOverview)
+            .into()]
     }
 
     fn on_window_resize(&mut self, _id: cosmic::iced::window::Id, width: f32, height: f32) {
@@ -744,12 +875,68 @@ impl Application for App {
                     });
                 }
                 self.permission = None;
+                if self.turn_active {
+                    self.harness_status = "Running".into();
+                }
                 cosmic::task::none()
             }
             Message::NewThread => {
-                self.new_thread();
+                self.open_folder_pick();
                 cosmic::task::none()
             }
+            Message::ToggleOverview => {
+                self.show_overview = !self.show_overview;
+                self.folder_pick = None;
+                cosmic::task::none()
+            }
+            Message::RestartHarness => self.restart_harness(),
+            Message::FolderText(text) => {
+                if let Some(pick) = &mut self.folder_pick {
+                    pick.text = text;
+                    pick.error.clear();
+                }
+                cosmic::task::none()
+            }
+            Message::PickRecent(path) => {
+                if let Some(pick) = &mut self.folder_pick {
+                    pick.text = path;
+                    pick.error.clear();
+                }
+                self.confirm_folder()
+            }
+            Message::ConfirmFolder => self.confirm_folder(),
+            Message::CancelFolder => {
+                self.folder_pick = None;
+                cosmic::task::none()
+            }
+            Message::ChooseFolder => self.choose_folder(),
+            Message::FolderDialog(path) => {
+                if let Some(path) = path {
+                    if let Some(pick) = &mut self.folder_pick {
+                        pick.text = path;
+                        pick.error.clear();
+                    }
+                    self.confirm_folder()
+                } else {
+                    if let Some(pick) = &mut self.folder_pick {
+                        pick.error =
+                            "The folder dialog is not available. Pick a recent folder.".into();
+                    }
+                    cosmic::task::none()
+                }
+            }
+            Message::FolderChecked { path, result } => match result {
+                Ok(()) => {
+                    self.create_thread(&path);
+                    cosmic::task::none()
+                }
+                Err(err) => {
+                    if let Some(pick) = &mut self.folder_pick {
+                        pick.error = err;
+                    }
+                    cosmic::task::none()
+                }
+            },
             Message::OpenThread(id) => {
                 self.open_thread(id);
                 cosmic::task::none()
@@ -995,9 +1182,11 @@ impl Application for App {
                 }
                 cosmic::task::none()
             }
-            Message::Agent { gen, event } => {
-                let mut restart = gen == self.gen && event.is_some();
-                if gen == self.gen {
+            Message::Agent { id, gen, event } => {
+                let focused = id == self.thread_id;
+                let mut restart = false;
+                if focused && gen == self.gen {
+                    restart = event.is_some();
                     match event {
                         Some(event) => {
                             if self.handle_event(event) {
@@ -1005,13 +1194,25 @@ impl Application for App {
                             }
                         }
                         None => {
-                            self.turn_active = false;
-                            self.cmd_tx = None;
+                            self.note_dead(None);
                             restart = false;
                         }
                     }
-                } else {
-                    restart = false;
+                } else if !focused {
+                    let matches = self.parked.get(&id).is_some_and(|parked| parked.gen == gen);
+                    if matches {
+                        restart = event.is_some();
+                        let stop = match event {
+                            Some(event) => self.apply_parked(id, event),
+                            None => {
+                                self.apply_parked(id, AgentEvent::Exited { code: None });
+                                true
+                            }
+                        };
+                        if stop {
+                            restart = false;
+                        }
+                    }
                 }
                 let stop = if self.stop_server_queued {
                     self.stop_server_queued = false;
@@ -1020,7 +1221,7 @@ impl Application for App {
                     cosmic::task::none()
                 };
                 let next = if restart {
-                    self.pump()
+                    self.pump_id(id)
                 } else {
                     cosmic::task::none()
                 };
@@ -1106,6 +1307,7 @@ fn ready() -> bool {
             stderr: String::new(),
             stderr_open: false,
             usage: String::new(),
+            notice: String::new(),
         });
         self.reasoning = "\
 The notes file is the source for this update. Read it first, then summarize the open item. Do not invent owners or dates."
@@ -1147,10 +1349,12 @@ The notes file is the source for this update. Read it first, then summarize the 
                 stderr: String::new(),
                 stderr_open: false,
                 usage: String::new(),
+                notice: String::new(),
             }],
             reasoning: String::new(),
             tools: Vec::new(),
             machine: "gpu".into(),
+            folder: "/home/user/notes".into(),
             archived: false,
             renamed: false,
         };
@@ -1165,6 +1369,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             reasoning: self.reasoning.clone(),
             tools: self.tools.clone(),
             machine: String::new(),
+            folder: "/home/user/work".into(),
             archived: false,
             renamed: false,
         };
@@ -1183,10 +1388,12 @@ The notes file is the source for this update. Read it first, then summarize the 
                 stderr: String::new(),
                 stderr_open: false,
                 usage: String::new(),
+                notice: String::new(),
             }],
             reasoning: String::new(),
             tools: Vec::new(),
             machine: String::new(),
+            folder: "/home/user/work".into(),
             archived: true,
             renamed: true,
         };
@@ -1200,10 +1407,74 @@ The notes file is the source for this update. Read it first, then summarize the 
                 ("opencode/big-pickle".into(), "opencode/big-pickle".into()),
             ],
         );
-        self.threads = vec![older, current, archived];
+        let remote = Thread {
+            id: 4,
+            title: "Check the remote disk".into(),
+            harness: "Cursor".into(),
+            model: "composer".into(),
+            reported_model: "composer".into(),
+            updated: 3,
+            exchanges: vec![Exchange {
+                harness: "Cursor".into(),
+                user: "Check the remote disk".into(),
+                assistant: String::new(),
+                error: "The harness exited before answering.".into(),
+                stderr: "harness failed: connection reset".into(),
+                stderr_open: true,
+                usage: "80 in, 12 out".into(),
+                notice: String::new(),
+            }],
+            reasoning: String::new(),
+            tools: Vec::new(),
+            machine: "gpu".into(),
+            folder: "/home/user/work".into(),
+            archived: false,
+            renamed: true,
+        };
+        self.threads = vec![older, current, remote, archived];
         self.thread_id = 2;
-        self.next_thread = 4;
-        self.clock = 2;
+        self.next_thread = 5;
+        self.clock = 3;
+        self.show_overview = true;
+        self.last_folder = "/home/user/work".into();
+        self.recent_folders = vec!["/home/user/work".into(), "/home/user/notes".into()];
+        self.turn_active = true;
+        self.harness_status = "Running".into();
+        self.live_reply =
+            "Reading notes.md\nDrafting the status update\nItem two is still open".into();
+        self.usage_line = "120 in, 40 out".into();
+        self.started = Some(Instant::now() - std::time::Duration::from_secs(125));
+        let mut waiting = blank_parked();
+        waiting.turn_active = true;
+        waiting.harness_status = "Waiting for permission".into();
+        waiting.permission = Some(PermissionUi {
+            key: 1,
+            title: "Edit notes.md".into(),
+            options: vec![PermissionOption {
+                id: "allow".into(),
+                label: "Allow".into(),
+                kind: "allow_once".into(),
+            }],
+        });
+        waiting.attention = true;
+        waiting.live_reply = "Listing open items\nWaiting to edit notes.md".into();
+        waiting.tail = "Listing open items\nWaiting to edit notes.md".into();
+        waiting.usage_line = "40 in, 8 out".into();
+        waiting.session_machine = "gpu".into();
+        waiting.started = Some(Instant::now() - std::time::Duration::from_secs(45));
+        self.parked.insert(1, waiting);
+        let mut exited = blank_parked();
+        exited.harness_status = "Error (code 1)".into();
+        exited.exit_code = Some(1);
+        exited.exit_status = Some(crate::session::RunStatus::Error);
+        exited.run_failed = true;
+        exited.attention = true;
+        exited.stderr_tail = "harness failed: connection reset".into();
+        exited.tail = "harness failed: connection reset".into();
+        exited.usage_line = "80 in, 12 out".into();
+        exited.session_machine = "gpu".into();
+        exited.started = Some(Instant::now() - std::time::Duration::from_secs(200));
+        self.parked.insert(4, exited);
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -1540,6 +1811,17 @@ The notes file is the source for this update. Read it first, then summarize the 
                 }
             }
         };
+        let folder = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == self.thread_id)
+            .map(|thread| thread.folder.clone())
+            .unwrap_or_default();
+        if !crate::session::folder_path_ok(&folder) {
+            self.set_banner("Choose a folder for this thread.");
+            self.turn_active = false;
+            return cosmic::task::none();
+        }
         let launch = self.launch_for_active();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -1553,13 +1835,21 @@ The notes file is the source for this update. Read it first, then summarize the 
             ev_tx: Some(ev_tx),
         }))));
         self.run_error.clear();
+        self.run_failed = false;
+        self.exit_code = None;
+        self.exit_status = None;
+        self.stopped_by_user = false;
+        self.empty_reply = false;
+        self.started = Some(Instant::now());
+        self.last_active = Instant::now();
         self.session_machine = self.machine_id();
         self.harness_status = if self.session_machine.is_empty() {
             "Starting".into()
         } else {
             "Connecting".into()
         };
-        self.pump()
+        let id = self.thread_id;
+        self.pump_id(id)
     }
 
     fn launch_for_active(&self) -> SessionLaunch {
@@ -1568,7 +1858,13 @@ The notes file is the source for this update. Read it first, then summarize the 
         let mut command = harness
             .map(|harness| harness.command.clone())
             .unwrap_or_default();
-        let mut work_dir = config::resolve_work_dir(&self.config);
+        let folder = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == self.thread_id)
+            .map(|thread| thread.folder.clone())
+            .unwrap_or_default();
+        let work_dir = std::path::PathBuf::from(&folder);
         let mut env = harness
             .map(|harness| harness.env.clone())
             .unwrap_or_default();
@@ -1582,7 +1878,6 @@ The notes file is the source for this update. Read it first, then summarize the 
                 env.insert(key.clone(), value.clone());
             }
             remote_host = machine.ssh.clone();
-            work_dir = std::path::PathBuf::from(&machine.workdir);
             if let Ok(stop) = launch::ssh_stop(&machine.ssh, &command) {
                 remote_stop = stop;
             }
@@ -1611,6 +1906,9 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn stop_harness(&mut self) {
+        self.stopped_by_user = true;
+        self.exit_status = None;
+        self.exit_code = None;
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(PromptCmd::Cancel);
             let _ = tx.send(PromptCmd::Shutdown);
@@ -1622,17 +1920,25 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.turn_active = false;
         self.pending_prompt = None;
         self.permission = None;
+        if self.harness_status != "Sample session" {
+            self.harness_status = "Idle".into();
+        }
     }
 
-    fn pump(&self) -> Task<Message> {
-        let gen = self.gen;
-        let events = self.events.clone();
-        let starter = self.starter.clone();
+    fn pump_id(&self, id: u64) -> Task<Message> {
+        let (gen, events, starter) = if id == self.thread_id {
+            (self.gen, self.events.clone(), self.starter.clone())
+        } else if let Some(parked) = self.parked.get(&id) {
+            (parked.gen, parked.events.clone(), parked.starter.clone())
+        } else {
+            return cosmic::task::none();
+        };
         cosmic::task::future(async move {
             if let Some(starter) = starter {
                 if let Some(start) = starter.lock().await.take() {
                     if let Err(err) = start.launch() {
                         return Message::Agent {
+                            id,
                             gen,
                             event: Some(AgentEvent::Error(err)),
                         };
@@ -1643,12 +1949,321 @@ The notes file is the source for this update. Read it first, then summarize the 
                 Some(events) => events.lock().await.recv().await,
                 None => None,
             };
-            Message::Agent { gen, event }
+            Message::Agent { id, gen, event }
         })
+    }
+
+    fn note_dead(&mut self, code: Option<i32>) {
+        self.cmd_tx = None;
+        self.events = None;
+        self.starter = None;
+        let saw_error = self.run_failed || self.pending_user.is_some();
+        if self.pending_user.is_some() && !self.run_failed {
+            self.fail_turn("The harness exited before answering.");
+        }
+        self.turn_active = false;
+        let status = crate::session::status_after_exit(
+            code,
+            self.stopped_by_user,
+            saw_error || self.run_failed,
+        );
+        if self.stopped_by_user {
+            self.exit_status = None;
+            self.exit_code = None;
+            self.stopped_by_user = false;
+            if self.harness_status != "Sample session" {
+                self.harness_status = "Idle".into();
+            }
+        } else {
+            self.exit_status = Some(status);
+            self.exit_code = code;
+            self.harness_status = crate::session::exit_label(status, code);
+            self.run_failed = status == crate::session::RunStatus::Error;
+        }
+    }
+
+    fn park_focus(&mut self) {
+        let id = self.thread_id;
+        if id == 0 {
+            return;
+        }
+        let parked = Parked {
+            cmd_tx: self.cmd_tx.take(),
+            events: self.events.take(),
+            starter: self.starter.take(),
+            gen: self.gen,
+            turn_active: self.turn_active,
+            harness_status: self.harness_status.clone(),
+            run_error: self.run_error.clone(),
+            run_failed: self.run_failed,
+            pending_user: self.pending_user.take(),
+            pending_harness: std::mem::take(&mut self.pending_harness),
+            pending_prompt: self.pending_prompt.take(),
+            stderr_tail: self.stderr_tail.clone(),
+            live_reply: std::mem::take(&mut self.live_reply),
+            permission: self.permission.take(),
+            usage_line: self.usage_line.clone(),
+            session_machine: self.session_machine.clone(),
+            exit_code: self.exit_code.take(),
+            exit_status: self.exit_status.take(),
+            stopped_by_user: self.stopped_by_user,
+            started: self.started.take(),
+            last_active: self.last_active,
+            attention: false,
+            empty_reply: self.empty_reply,
+            tail: String::new(),
+        };
+        self.turn_active = false;
+        self.run_failed = false;
+        self.stopped_by_user = false;
+        self.empty_reply = false;
+        self.usage_line.clear();
+        self.stderr_tail.clear();
+        self.session_machine.clear();
+        self.run_error.clear();
+        self.harness_status = "Idle".into();
+        self.parked.insert(id, parked);
+    }
+
+    fn unpark(&mut self, id: u64) {
+        let Some(parked) = self.parked.remove(&id) else {
+            self.cmd_tx = None;
+            self.events = None;
+            self.starter = None;
+            self.turn_active = false;
+            self.pending_user = None;
+            self.pending_prompt = None;
+            self.permission = None;
+            self.live_reply.clear();
+            self.exit_code = None;
+            self.exit_status = None;
+            self.stopped_by_user = false;
+            self.started = None;
+            self.empty_reply = false;
+            self.run_error.clear();
+            self.run_failed = false;
+            if self.harness_status != "Sample session" {
+                self.harness_status = "Idle".into();
+            }
+            return;
+        };
+        self.cmd_tx = parked.cmd_tx;
+        self.events = parked.events;
+        self.starter = parked.starter;
+        self.gen = parked.gen;
+        self.turn_active = parked.turn_active;
+        self.harness_status = parked.harness_status;
+        self.run_error = parked.run_error;
+        self.run_failed = parked.run_failed;
+        self.pending_user = parked.pending_user;
+        self.pending_harness = parked.pending_harness;
+        self.pending_prompt = parked.pending_prompt;
+        self.stderr_tail = parked.stderr_tail;
+        self.live_reply = parked.live_reply;
+        self.permission = parked.permission;
+        self.usage_line = parked.usage_line;
+        self.session_machine = parked.session_machine;
+        self.exit_code = parked.exit_code;
+        self.exit_status = parked.exit_status;
+        self.stopped_by_user = parked.stopped_by_user;
+        self.started = parked.started;
+        self.last_active = parked.last_active;
+        self.empty_reply = parked.empty_reply;
+    }
+
+    /// Returns true when that session's pump should stop.
+    fn apply_parked(&mut self, id: u64, event: AgentEvent) -> bool {
+        let Some(parked) = self.parked.get_mut(&id) else {
+            return true;
+        };
+        parked.last_active = Instant::now();
+        let mut report: Option<String> = None;
+        let mut finished: Option<Exchange> = None;
+        let stop = match event {
+            AgentEvent::Ready => {
+                parked.harness_status = "Ready".into();
+                if let Some(text) = parked.pending_prompt.take() {
+                    if let Some(tx) = &parked.cmd_tx {
+                        let _ = tx.send(PromptCmd::User {
+                            text,
+                            model: String::new(),
+                            endpoint: EndpointConfig::fallback(),
+                            request: crate::launch::RequestParams::default(),
+                        });
+                    }
+                }
+                false
+            }
+            AgentEvent::MessageDelta(text) => {
+                parked.live_reply.push_str(&text);
+                parked.tail = crate::session::last_lines(&parked.live_reply, 3);
+                parked.turn_active = true;
+                false
+            }
+            AgentEvent::ReasoningDelta(_) => false,
+            AgentEvent::ToolUpsert { name, status, .. } => {
+                let line = format!(
+                    "{} {}",
+                    name.unwrap_or_else(|| "tool".into()),
+                    status.unwrap_or_default()
+                );
+                parked.tail = crate::session::last_lines(&line, 3);
+                false
+            }
+            AgentEvent::Permission {
+                request_key,
+                title,
+                options,
+            } => {
+                parked.permission = Some(PermissionUi {
+                    key: request_key,
+                    title,
+                    options,
+                });
+                parked.attention = true;
+                parked.harness_status = "Waiting for permission".into();
+                false
+            }
+            AgentEvent::TurnFinished { .. } => {
+                parked.turn_active = false;
+                parked.attention = true;
+                parked.harness_status = "Idle".into();
+                let assistant = std::mem::take(&mut parked.live_reply);
+                parked.empty_reply = crate::session::empty_reply(&assistant, &[]);
+                parked.tail = crate::session::last_lines(&assistant, 3);
+                if let Some(user) = parked.pending_user.take() {
+                    let notice = if parked.empty_reply {
+                        "empty reply".to_string()
+                    } else {
+                        String::new()
+                    };
+                    finished = Some(Exchange {
+                        harness: parked.pending_harness.clone(),
+                        user,
+                        assistant,
+                        error: String::new(),
+                        stderr: String::new(),
+                        stderr_open: false,
+                        usage: parked.usage_line.clone(),
+                        notice,
+                    });
+                }
+                false
+            }
+            AgentEvent::Error(text) => {
+                parked.run_failed = true;
+                parked.run_error = text;
+                parked.harness_status = "Error".into();
+                parked.exit_status = Some(crate::session::RunStatus::Error);
+                false
+            }
+            AgentEvent::Stderr(text) => {
+                parked.stderr_tail = text;
+                false
+            }
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                parked.usage_line = format!("{input_tokens} in, {output_tokens} out");
+                false
+            }
+            AgentEvent::SessionModel { reported, .. } => {
+                if !reported.is_empty() {
+                    report = Some(reported);
+                }
+                false
+            }
+            AgentEvent::NativeModels { .. } | AgentEvent::Status(_) => false,
+            AgentEvent::Exited { code } => {
+                let saw = parked.run_failed;
+                let requested = parked.stopped_by_user;
+                let status = crate::session::status_after_exit(code, requested, saw);
+                parked.cmd_tx = None;
+                parked.turn_active = false;
+                parked.exit_code = code;
+                if requested {
+                    parked.exit_status = None;
+                    parked.harness_status = "Idle".into();
+                    parked.stopped_by_user = false;
+                } else {
+                    parked.exit_status = Some(status);
+                    parked.harness_status = crate::session::exit_label(status, code);
+                    parked.attention = true;
+                }
+                true
+            }
+        };
+        if let Some(reported) = report {
+            if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) {
+                thread.reported_model = reported;
+            }
+        }
+        if let Some(exchange) = finished {
+            if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) {
+                thread.exchanges.push(exchange);
+            }
+        }
+        stop
+    }
+
+    fn stop_parked(&mut self, id: u64) {
+        let Some(parked) = self.parked.get_mut(&id) else {
+            return;
+        };
+        parked.stopped_by_user = true;
+        parked.exit_status = None;
+        if let Some(tx) = &parked.cmd_tx {
+            let _ = tx.send(PromptCmd::Cancel);
+            let _ = tx.send(PromptCmd::Shutdown);
+        }
+        parked.gen = parked.gen.wrapping_add(1);
+        parked.cmd_tx = None;
+        parked.events = None;
+        parked.starter = None;
+        parked.turn_active = false;
+        parked.harness_status = "Idle".into();
+    }
+
+    fn sweep_idle(&mut self) {
+        let minutes = self.config.idle_stop_minutes;
+        if minutes == 0 || self.demo {
+            return;
+        }
+        let now = Instant::now();
+        if self.cmd_tx.is_some()
+            && !self.turn_active
+            && self.permission.is_none()
+            && crate::session::idle_expired(self.last_active, now, minutes)
+        {
+            self.stop_harness();
+        }
+        let stale: Vec<u64> = self
+            .parked
+            .iter()
+            .filter(|(_, parked)| {
+                parked.cmd_tx.is_some()
+                    && !parked.turn_active
+                    && parked.permission.is_none()
+                    && crate::session::idle_expired(parked.last_active, now, minutes)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.stop_parked(id);
+        }
+    }
+
+    fn attention_count(&self) -> usize {
+        self.parked
+            .values()
+            .filter(|parked| parked.attention)
+            .count()
     }
 
     /// Returns true when the pump must stop.
     fn handle_event(&mut self, event: AgentEvent) -> bool {
+        self.last_active = Instant::now();
         match event {
             AgentEvent::Ready => {
                 self.harness_status = "Ready".into();
@@ -1756,6 +2371,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                     title,
                     options,
                 });
+                self.harness_status = "Waiting for permission".into();
                 false
             }
             AgentEvent::Usage {
@@ -1769,15 +2385,8 @@ The notes file is the source for this update. Read it first, then summarize the 
                 self.finish_turn(&stop_reason);
                 false
             }
-            AgentEvent::Exited => {
-                self.cmd_tx = None;
-                if self.pending_user.is_some() && !self.run_failed {
-                    self.fail_turn("The harness exited before answering.");
-                }
-                self.turn_active = false;
-                if !self.run_failed && self.harness_status != "Sample session" {
-                    self.harness_status = "Stopped".into();
-                }
+            AgentEvent::Exited { code } => {
+                self.note_dead(code);
                 true
             }
         }
@@ -1832,14 +2441,28 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.turn_active = false;
         self.harness_status = format!("Finished ({stop_reason})");
         if let Some(user) = self.pending_user.take() {
+            let assistant = std::mem::take(&mut self.live_reply);
+            let tool_pairs: Vec<(&str, &str)> = self
+                .tools
+                .iter()
+                .filter(|row| !row.logged)
+                .map(|row| (row.status.as_str(), row.result.as_str()))
+                .collect();
+            let notice = if crate::session::empty_reply(&assistant, &tool_pairs) {
+                "empty reply".to_string()
+            } else {
+                String::new()
+            };
+            self.empty_reply = !notice.is_empty();
             self.exchanges.push(Exchange {
                 harness: self.pending_harness.clone(),
                 user,
-                assistant: std::mem::take(&mut self.live_reply),
+                assistant,
                 error: String::new(),
                 stderr: String::new(),
                 stderr_open: false,
                 usage: self.usage_line.clone(),
+                notice,
             });
         }
         self.run_failed = false;
@@ -1872,6 +2495,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 stderr: self.stderr_tail.clone(),
                 stderr_open: self.stderr_tail.lines().count() <= 12,
                 usage: self.usage_line.clone(),
+                notice: String::new(),
             });
         }
         if !assistant.is_empty() {
@@ -1990,6 +2614,7 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn poll_stats(&mut self) -> Task<Message> {
+        self.sweep_idle();
         self.note_child_exit();
         if self.poll_inflight {
             return cosmic::task::none();
@@ -2073,6 +2698,352 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
     }
 
+    fn focus_folder(&self) -> String {
+        self.threads
+            .iter()
+            .find(|thread| thread.id == self.thread_id)
+            .map(|thread| {
+                if thread.folder.is_empty() {
+                    "No folder".to_string()
+                } else {
+                    thread.folder.clone()
+                }
+            })
+            .unwrap_or_else(|| "No folder".into())
+    }
+
+    fn focus_status(&self) -> (crate::session::RunStatus, String) {
+        if let Some(status) = self.exit_status {
+            return (status, crate::session::exit_label(status, self.exit_code));
+        }
+        if self.permission.is_some() || self.harness_status == "Waiting for permission" {
+            return (
+                crate::session::RunStatus::Waiting,
+                crate::session::RunStatus::Waiting.label().into(),
+            );
+        }
+        let running = self.turn_active
+            || matches!(
+                self.harness_status.as_str(),
+                "Running" | "Starting" | "Connecting" | "Ready"
+            )
+            || self.harness_status.starts_with("Connected");
+        if running {
+            return (
+                crate::session::RunStatus::Running,
+                crate::session::RunStatus::Running.label().into(),
+            );
+        }
+        if self.run_failed || self.harness_status == "Error" {
+            return (
+                crate::session::RunStatus::Error,
+                crate::session::RunStatus::Error.label().into(),
+            );
+        }
+        (
+            crate::session::RunStatus::Idle,
+            crate::session::RunStatus::Idle.label().into(),
+        )
+    }
+
+    fn parked_status(parked: &Parked) -> (crate::session::RunStatus, String) {
+        if let Some(status) = parked.exit_status {
+            return (status, crate::session::exit_label(status, parked.exit_code));
+        }
+        if parked.permission.is_some() || parked.harness_status == "Waiting for permission" {
+            return (
+                crate::session::RunStatus::Waiting,
+                crate::session::RunStatus::Waiting.label().into(),
+            );
+        }
+        if parked.turn_active
+            || matches!(
+                parked.harness_status.as_str(),
+                "Running" | "Starting" | "Connecting" | "Ready"
+            )
+        {
+            return (
+                crate::session::RunStatus::Running,
+                crate::session::RunStatus::Running.label().into(),
+            );
+        }
+        if parked.run_failed {
+            return (
+                crate::session::RunStatus::Error,
+                crate::session::RunStatus::Error.label().into(),
+            );
+        }
+        (
+            crate::session::RunStatus::Idle,
+            crate::session::RunStatus::Idle.label().into(),
+        )
+    }
+
+    fn machine_label(&self, id: &str) -> String {
+        if id.is_empty() {
+            return "This computer".into();
+        }
+        self.config
+            .machines
+            .iter()
+            .find(|machine| machine.id == id)
+            .map(|machine| machine.label.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn elapsed_since(&self, started: Option<Instant>) -> String {
+        match started {
+            Some(started) => crate::session::format_elapsed(started.elapsed()),
+            None => "—".into(),
+        }
+    }
+
+    fn overview_grid(&self) -> Element<'_, Message> {
+        let (width, _) = self.logical_size();
+        let columns = if width >= 900.0 { 2 } else { 1 };
+        let space = cosmic::theme::spacing().space_s;
+        let ids: Vec<u64> = self
+            .threads
+            .iter()
+            .filter(|thread| !thread.archived)
+            .map(|thread| thread.id)
+            .collect();
+        let mut grid = widget::Column::new()
+            .spacing(space)
+            .width(Length::Fill)
+            .push(widget::text::title4("Overview"));
+        let mut row = widget::Row::new().spacing(space).width(Length::Fill);
+        let mut count = 0;
+        for id in ids {
+            row = row.push(self.overview_tile(id));
+            count += 1;
+            if count == columns {
+                grid = grid.push(row);
+                row = widget::Row::new().spacing(space).width(Length::Fill);
+                count = 0;
+            }
+        }
+        if count > 0 {
+            grid = grid.push(row);
+        }
+        widget::scrollable(grid)
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn overview_tile(&self, id: u64) -> Element<'_, Message> {
+        let thread = self.threads.iter().find(|thread| thread.id == id);
+        let title = thread
+            .map(|thread| thread.title.clone())
+            .unwrap_or_else(|| "Thread".into());
+        let harness = thread
+            .map(|thread| thread.harness.clone())
+            .unwrap_or_default();
+        let model = thread
+            .map(|thread| {
+                if thread.reported_model.is_empty() {
+                    thread.model.clone()
+                } else {
+                    thread.reported_model.clone()
+                }
+            })
+            .unwrap_or_default();
+        let folder = thread
+            .map(|thread| thread.folder.clone())
+            .unwrap_or_default();
+        let machine_id = thread
+            .map(|thread| thread.machine.clone())
+            .unwrap_or_default();
+        let (status, status_text, elapsed, tokens, tail, attention) = if id == self.thread_id {
+            let (status, text) = self.focus_status();
+            let tail = crate::session::last_lines(&self.live_reply, 3);
+            (
+                status,
+                text,
+                self.elapsed_since(self.started),
+                self.usage_line.clone(),
+                tail,
+                false,
+            )
+        } else if let Some(parked) = self.parked.get(&id) {
+            let (status, text) = Self::parked_status(parked);
+            let tail = if parked.tail.is_empty() {
+                crate::session::last_lines(&parked.live_reply, 3)
+            } else {
+                parked.tail.clone()
+            };
+            (
+                status,
+                text,
+                self.elapsed_since(parked.started),
+                parked.usage_line.clone(),
+                tail,
+                parked.attention,
+            )
+        } else {
+            (
+                crate::session::RunStatus::Idle,
+                "Idle".into(),
+                "—".into(),
+                String::new(),
+                String::new(),
+                false,
+            )
+        };
+        let kind = match status {
+            crate::session::RunStatus::Running | crate::session::RunStatus::Waiting => {
+                Presence::Connected
+            }
+            crate::session::RunStatus::Idle => Presence::Idle,
+            crate::session::RunStatus::Exited | crate::session::RunStatus::Error => Presence::Error,
+        };
+        let mut lines = widget::Column::new()
+            .spacing(4)
+            .width(Length::Fill)
+            .push(
+                widget::text::body(title)
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            )
+            .push(
+                widget::text::caption(format!(
+                    "{} · {} · {}",
+                    self.machine_label(&machine_id),
+                    if harness.is_empty() {
+                        "No harness"
+                    } else {
+                        harness.as_str()
+                    },
+                    if model.is_empty() {
+                        "no model"
+                    } else {
+                        model.as_str()
+                    }
+                ))
+                .width(Length::Fill)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            )
+            .push(
+                widget::text::caption(if folder.is_empty() {
+                    "No folder".to_string()
+                } else {
+                    folder
+                })
+                .width(Length::Fill)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+            )
+            .push(
+                widget::Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(status_dot(kind))
+                    .push(widget::text::caption(format!("{status_text} · {elapsed}"))),
+            );
+        if !tokens.is_empty() {
+            lines = lines.push(widget::text::caption(tokens));
+        }
+        if attention {
+            lines = lines.push(widget::text::caption("Needs attention"));
+        }
+        if !tail.is_empty() {
+            lines = lines.push(
+                widget::text::caption(tail)
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::WordOrGlyph),
+            );
+        }
+        widget::button::custom(widget::container(lines).padding(8).width(Length::Fill))
+            .on_press(Message::OpenThread(id))
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn exit_panel(&self) -> Element<'_, Message> {
+        let label = self
+            .exit_status
+            .map(|status| crate::session::exit_label(status, self.exit_code))
+            .unwrap_or_else(|| "Exited".into());
+        let mut column = widget::Column::new()
+            .spacing(cosmic::theme::spacing().space_xs)
+            .width(Length::Fill)
+            .push(widget::text::body(label))
+            .push(widget::button::suggested("Restart").on_press(Message::RestartHarness));
+        if !self.stderr_tail.is_empty() {
+            column = column.push(
+                widget::text::caption(self.stderr_tail.clone())
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::WordOrGlyph),
+            );
+        }
+        widget::container(column)
+            .class(cosmic::theme::style::Container::Card)
+            .padding(cosmic::theme::spacing().space_s)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn folder_picker(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let remote = self.selected_machine();
+        let heading = match remote {
+            Some(machine) => format!("Folder on {}", machine.label),
+            None => "Working folder".into(),
+        };
+        let hint = match remote {
+            Some(_) => "Type an absolute path. Lumen checks it with ssh test -d.",
+            None => "Pick a folder for this thread. Home is not used unless you choose it.",
+        };
+        let text = self
+            .folder_pick
+            .as_ref()
+            .map(|pick| pick.text.as_str())
+            .unwrap_or("");
+        let error = self
+            .folder_pick
+            .as_ref()
+            .map(|pick| pick.error.as_str())
+            .unwrap_or("");
+        let mut column = widget::Column::new()
+            .spacing(space.space_xs)
+            .width(Length::Fill)
+            .push(widget::text::title4(heading))
+            .push(widget::text::body(hint).width(Length::Fill))
+            .push(text_field("Absolute folder", text, Message::FolderText))
+            .push(
+                widget::button::suggested(if remote.is_some() {
+                    "Check folder"
+                } else {
+                    "Use this folder"
+                })
+                .on_press(Message::ConfirmFolder),
+            );
+        if remote.is_none() {
+            column = column
+                .push(widget::button::standard("Choose folder…").on_press(Message::ChooseFolder));
+        }
+        column = column.push(widget::text::caption("Recent"));
+        for path in &self.recent_folders {
+            let path = path.clone();
+            column = column.push(
+                widget::button::text(path.clone())
+                    .on_press(Message::PickRecent(path))
+                    .width(Length::Fill),
+            );
+        }
+        if !error.is_empty() {
+            column = column.push(widget::text::caption(error.to_string()));
+        }
+        column = column.push(widget::button::standard("Cancel").on_press(Message::CancelFolder));
+        widget::scrollable(column)
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into()
+    }
+
     fn center_pane(&self) -> Element<'_, Message> {
         let (_, height) = self.logical_size();
         let space = cosmic::theme::spacing();
@@ -2113,11 +3084,20 @@ The notes file is the source for this update. Read it first, then summarize the 
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
             );
         }
-        column = column
-            .push(self.transcript())
-            .push(self.reasoning_panel())
-            .push(self.tool_log())
-            .push(self.composer());
+        if self.folder_pick.is_some() {
+            column = column.push(self.folder_picker());
+        } else if self.show_overview {
+            column = column.push(self.overview_grid());
+        } else {
+            if self.exit_status.is_some() {
+                column = column.push(self.exit_panel());
+            }
+            column = column
+                .push(self.transcript())
+                .push(self.reasoning_panel())
+                .push(self.tool_log())
+                .push(self.composer());
+        }
         if !tight {
             column = column.push(
                 widget::text::caption(format!(
@@ -2245,11 +3225,32 @@ The notes file is the source for this update. Read it first, then summarize the 
             .width(Length::Fill)
             .wrapping(Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-        let body = widget::Column::new()
+        let folder_text = if thread.folder.is_empty() {
+            "No folder".to_string()
+        } else {
+            thread.folder.clone()
+        };
+        let folder = widget::text::caption(folder_text)
+            .width(Length::Fill)
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        let mut body = widget::Column::new()
             .spacing(2)
             .width(Length::Fill)
             .push(title)
-            .push(caption);
+            .push(caption)
+            .push(folder);
+        if self
+            .parked
+            .get(&thread.id)
+            .is_some_and(|parked| parked.attention)
+        {
+            body = body.push(
+                widget::text::caption("Needs attention")
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None),
+            );
+        }
         let open = widget::button::custom(body)
             .on_press(Message::OpenThread(thread.id))
             .width(Length::Fill);
@@ -2392,6 +3393,14 @@ The notes file is the source for this update. Read it first, then summarize the 
             .push(labeled(
                 "Model",
                 dropdown_owned(self.model_labels.clone(), self.model_index, Message::Model),
+            ))
+            .push(labeled(
+                "Folder",
+                widget::text::caption(self.focus_folder())
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                    .into(),
             ));
         widget::container(body)
             .class(cosmic::theme::style::Container::Card)
@@ -2443,15 +3452,23 @@ The notes file is the source for this update. Read it first, then summarize the 
                 format!("{word} · {key}")
             }
         };
-        if !self.run_error.is_empty() {
+        let (status, label) = self.focus_status();
+        let kind = match status {
+            crate::session::RunStatus::Running | crate::session::RunStatus::Waiting => {
+                Presence::Connected
+            }
+            crate::session::RunStatus::Idle => Presence::Idle,
+            crate::session::RunStatus::Exited | crate::session::RunStatus::Error => Presence::Error,
+        };
+        if !self.run_error.is_empty()
+            && !matches!(
+                status,
+                crate::session::RunStatus::Exited | crate::session::RunStatus::Error
+            )
+        {
             return (Presence::Error, one_status_line(&self.run_error, &key));
         }
-        let status = self.harness_status.as_str();
-        let connected = self.turn_active || status == "Ready" || status.starts_with("Connected");
-        if connected {
-            return (Presence::Connected, with_key("Connected".into()));
-        }
-        (Presence::Idle, with_key("Idle".into()))
+        (kind, with_key(label))
     }
 
     fn selection_is_native(&self) -> bool {
@@ -2843,6 +3860,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             reasoning: String::new(),
             tools: Vec::new(),
             machine: String::new(),
+            folder: String::new(),
             archived: false,
             renamed: false,
         }];
@@ -2919,9 +3937,110 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.sync_launch_text();
     }
 
-    fn new_thread(&mut self) {
-        self.stop_live_harness();
+    fn open_folder_pick(&mut self) {
+        let text = crate::session::default_folder(&self.last_folder, &self.recent_folders)
+            .unwrap_or("")
+            .to_string();
+        self.folder_pick = Some(FolderPick {
+            text,
+            error: String::new(),
+        });
+        self.show_overview = false;
+    }
+
+    fn confirm_folder(&mut self) -> Task<Message> {
+        let Some(text) = self.folder_pick.as_ref().map(|pick| pick.text.clone()) else {
+            return cosmic::task::none();
+        };
+        let path = text.trim().to_string();
+        if !crate::session::folder_path_ok(&path) {
+            if let Some(pick) = &mut self.folder_pick {
+                pick.error = "Pick an absolute folder. Home is not used automatically.".into();
+            }
+            return cosmic::task::none();
+        }
+        if self.demo {
+            self.create_thread(&path);
+            return cosmic::task::none();
+        }
+        if let Some(machine) = self.selected_machine() {
+            let host = machine.ssh.clone();
+            let checked = path.clone();
+            return cosmic::task::future(async move {
+                Message::FolderChecked {
+                    path: checked.clone(),
+                    result: crate::launch::ssh_dir_exists(&host, &checked).await,
+                }
+            });
+        }
+        if !std::path::Path::new(&path).is_dir() {
+            if let Some(pick) = &mut self.folder_pick {
+                pick.error = "That folder does not exist on this computer.".into();
+            }
+            return cosmic::task::none();
+        }
+        self.create_thread(&path);
+        cosmic::task::none()
+    }
+
+    fn choose_folder(&mut self) -> Task<Message> {
+        if self.selected_machine().is_some() || self.demo {
+            return self.confirm_folder();
+        }
+        let start = self
+            .folder_pick
+            .as_ref()
+            .map(|pick| pick.text.clone())
+            .unwrap_or_default();
+        let argv =
+            crate::session::folder_dialog_argv((!start.is_empty()).then_some(start.as_str()));
+        cosmic::task::future(async move {
+            let mut cmd = tokio::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            match cmd.output().await {
+                Ok(output) if output.status.success() => {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if path.is_empty() {
+                        Message::FolderDialog(None)
+                    } else {
+                        Message::FolderDialog(Some(path))
+                    }
+                }
+                _ => Message::FolderDialog(None),
+            }
+        })
+    }
+
+    fn restart_harness(&mut self) -> Task<Message> {
+        if self.demo {
+            self.set_banner("Demo does not start a harness.");
+            return cosmic::task::none();
+        }
+        let folder = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == self.thread_id)
+            .map(|thread| thread.folder.clone())
+            .unwrap_or_default();
+        if !crate::session::folder_path_ok(&folder) {
+            self.set_banner("Choose a folder for this thread.");
+            return cosmic::task::none();
+        }
+        self.stop_harness();
+        self.start_harness()
+    }
+
+    fn create_thread(&mut self, folder: &str) {
+        let folder = folder.trim().to_string();
+        self.folder_pick = None;
+        self.last_folder = folder.clone();
+        crate::session::remember_folder(&mut self.recent_folders, &folder);
+        if !self.demo {
+            let _ =
+                config::write_folders(&self.config_dir, &self.last_folder, &self.recent_folders);
+        }
         self.store_active(false);
+        self.park_focus();
         self.clock += 1;
         let id = self.next_thread;
         self.next_thread += 1;
@@ -2942,6 +4061,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             reasoning: String::new(),
             tools: Vec::new(),
             machine,
+            folder,
             archived: false,
             renamed: false,
         });
@@ -2954,16 +4074,19 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn open_thread(&mut self, id: u64) {
+        self.show_overview = false;
+        self.folder_pick = None;
         if id == self.thread_id {
             self.thread_menu = None;
             return;
         }
-        self.stop_live_harness();
         self.store_active(false);
+        self.park_focus();
         self.thread_menu = None;
         self.delete_confirm = None;
         self.rename_for = None;
         self.open_thread_into_view(id);
+        self.unpark(id);
         self.save_threads();
     }
 
@@ -3026,6 +4149,9 @@ The notes file is the source for this update. Read it first, then summarize the 
         if id == self.thread_id {
             self.stop_live_harness();
             self.store_active(false);
+        } else {
+            self.stop_parked(id);
+            self.parked.remove(&id);
         }
         if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) {
             thread.archived = true;
@@ -3054,6 +4180,9 @@ The notes file is the source for this update. Read it first, then summarize the 
         let current = id == self.thread_id;
         if current {
             self.stop_live_harness();
+        } else {
+            self.stop_parked(id);
+            self.parked.remove(&id);
         }
         self.threads.retain(|thread| thread.id != id);
         self.thread_menu = None;
@@ -3089,7 +4218,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             .max_by_key(|thread| (thread.updated, thread.id))
             .map(|thread| thread.id);
         if let Some(id) = next {
-            self.open_thread_into_view(id);
+            self.open_thread(id);
         } else {
             self.clock += 1;
             let id = self.next_thread;
@@ -3109,6 +4238,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 reasoning: String::new(),
                 tools: Vec::new(),
                 machine: self.machine_id(),
+                folder: self.last_folder.clone(),
                 archived: false,
                 renamed: false,
             });
@@ -3693,6 +4823,9 @@ The notes file is the source for this update. Read it first, then summarize the 
             children.push(user_bubble(&exchange.harness, &exchange.user));
             if !exchange.assistant.is_empty() {
                 children.push(markdown_view(&exchange.assistant));
+            }
+            if !exchange.notice.is_empty() {
+                children.push(wrap_line(exchange.notice.clone()));
             }
             if !exchange.usage.is_empty() {
                 children.push(wrap_line(exchange.usage.clone()));
@@ -4374,6 +5507,7 @@ mod tests {
             stderr: String::new(),
             stderr_open: false,
             usage: String::new(),
+            notice: String::new(),
         }];
         assert_eq!(
             thread_title(&exchanges),
@@ -4389,6 +5523,7 @@ mod tests {
             stderr: String::new(),
             stderr_open: false,
             usage: String::new(),
+            notice: String::new(),
         }];
         assert!(thread_title(&exchanges).ends_with('…'));
         assert!(thread_title(&exchanges).chars().count() < 80);

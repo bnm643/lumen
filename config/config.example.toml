@@ -9,14 +9,17 @@
 # Name an environment variable instead; Lumen reads it at runtime and
 # does not write the value into logs, history, or the window.
 
-# Working directory handed to ACP harnesses.
-# Empty means the directory Lumen was started from.
-# Relative paths are resolved from that directory.
+# Optional folder offered in the new-thread list. A thread uses a folder
+# only after it is picked. Empty does not fall back to the home directory.
 work_dir = ""
 
 # Stop the local server Lumen itself started when an agent run finishes.
 # The checkbox in the window remembers a later choice in state.toml.
 auto_stop_server = true
+
+# Stop a harness that has been idle for this many minutes.
+# 0 leaves the process running. The default is off.
+idle_stop_minutes = 0
 
 # How often to refresh tokens/sec and VRAM, in milliseconds.
 # Values below 1000 are raised to 1000 so the window stays idle.

@@ -405,14 +405,16 @@ adds `VRAM over 95%`.
 Three columns:
 
 - **Threads** (left) — **New thread**, then conversations newest first. Each
-  row shows the harness and, once a session has reported it, the model that
-  harness is using. Click a row to switch. Leaving a running thread stops
-  its harness. Threads are remembered in `threads.json` next to the session
-  files. `--demo` does not write that file.
+  row shows the harness, the model the harness reported, and the thread's
+  folder. Click a row to switch. Each thread keeps its own harness process,
+  so several can run at once. Archive and delete stop that thread's process.
+  Threads are remembered in `threads.json` next to the session files.
+  `--demo` does not write that file.
 - **Conversation** (center) — the transcript, the reasoning panel, the tool
   log, and the message box. Replies are rendered as Markdown. Fenced code
   uses a monospace font.
-- **Agent** (right) — one card with **Run on**, **Harness**, and **Model**.
+- **Agent** (right) — one card with **Run on**, **Harness**, **Model**, and
+  the thread's folder.
   The model menu is grouped into **Lumen endpoints** and the harness's own
   models. A status line under the card shows a dot for connected, idle, or
   error, and **Key found** or **Key missing** when the endpoint names a key.
@@ -436,6 +438,29 @@ screen; a tall tile gives the extra height to the conversation.
 `--demo` opens a sample transcript with the reasoning panel open. It does not
 start a harness or a server.
 
+**Overview** on the toolbar replaces the conversation with one tile per open
+thread. A tile shows the title, machine, harness, model, folder, status
+(running, waiting for permission, idle, exited, or error), elapsed time,
+token counts when the harness reported them, and the last lines of streaming
+output. Click a tile to open that thread. A background thread that finishes
+or asks for permission marks the toolbar and the thread row.
+
+**New thread** asks for a working folder before the thread is created. On
+this computer that is a folder dialog plus the recent list. On a remote
+machine it is an absolute path, checked with `ssh host -- test -d -- path`.
+The path is the ACP session cwd. An empty choice does not fall back to
+`$HOME`; the last folder you used is the default.
+
+When a harness process exits, or its stdio closes, the thread is **Exited**
+or **Error** with the exit code and the last stderr lines. **Restart**
+starts that thread's harness again and opens a new session. A thread is
+**Idle** only while its process is still running, or after you stopped it.
+A turn that ends with no assistant text and no tool result shows
+`empty reply`.
+
+`idle_stop_minutes` in the config file stops a harness that has been idle
+for that many minutes. `0`, the default, leaves it running.
+
 ## Session history
 
 Each launch appends JSONL under:
@@ -451,9 +476,9 @@ run is not stored as only the user's message. The thread list is
 `threads.json` in the same `agent-viewer` directory. `--demo` does not write
 history.
 
-If a harness exits before it answers, the conversation shows that error and
-an expandable block with the last 50 stderr lines. A later "stopped" status
-does not replace that text.
+If a harness exits before it answers, the conversation shows that error, the
+exit code, and the last stderr lines, with **Restart**. A dead process is
+not shown as idle.
 
 Auto-stop runs only after a turn that finishes (`end_turn` and the same
 kind of completion). A prompt error or a harness crash leaves the local
@@ -470,6 +495,14 @@ to retry.
 ![Model list showing xAI / grok-4 with the key status line](docs/key-status.png)
 
 *A cloud endpoint reports its key status (here, key missing) under the model name. The key itself is never shown.*
+
+![Overview grid with one tile per open thread](docs/overview.png)
+
+*Overview shows one tile per open thread: machine, harness, model, folder, status, and the last lines of output.*
+
+![Working folder chooser for a new thread](docs/folder-picker.png)
+
+*New thread asks for a working folder, with recent folders listed below.*
 
 ## Privacy
 

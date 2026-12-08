@@ -24,7 +24,7 @@ impl HarnessDriver for DemoHarness {
 async fn run(
     mut cmds: UnboundedReceiver<PromptCmd>,
     events: UnboundedSender<AgentEvent>,
-) -> Result<(), String> {
+) -> Result<Option<i32>, String> {
     let _ = events.send(AgentEvent::Ready);
     while let Some(cmd) = cmds.recv().await {
         match cmd {
@@ -75,5 +75,5 @@ async fn run(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }

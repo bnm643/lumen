@@ -23,7 +23,7 @@ async fn run(
     launch: SessionLaunch,
     mut cmds: UnboundedReceiver<PromptCmd>,
     events: UnboundedSender<AgentEvent>,
-) -> Result<(), String> {
+) -> Result<Option<i32>, String> {
     let mut messages = Vec::new();
     if let Some(prompt) = launch.system_prompt.as_ref() {
         if !prompt.trim().is_empty() {
@@ -91,5 +91,5 @@ async fn run(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
