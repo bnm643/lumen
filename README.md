@@ -1,5 +1,9 @@
 # Lumen
 
+![Lumen running Inkling through Grok Build](docs/screenshot.png)
+
+*Lumen's three-column layout: threads on the left, the chat in the middle, and harness, model, and settings on the right.*
+
 Lumen is a small COSMIC desktop app for running and watching **local** AI
 agents on one computer. It uses [libcosmic](https://github.com/pop-os/libcosmic),
 so it follows the system theme the same way COSMIC Settings does.
