@@ -4,15 +4,16 @@
 
 *Threads on the left, the chat in the middle, and Run on, harness, model, and settings on the right.*
 
-Lumen is a small COSMIC desktop app for running and watching **local** AI
-agents on one computer. It uses [libcosmic](https://github.com/pop-os/libcosmic),
-so it follows the system theme the same way COSMIC Settings does.
+Lumen is a small COSMIC desktop viewer for AI agent harnesses. It runs them on
+this computer, on another machine over SSH, or through cloud APIs. It uses
+[libcosmic](https://github.com/pop-os/libcosmic), so it follows the system
+theme the same way COSMIC Settings does.
 
 The window has three jobs:
 
-- pick a harness and a local model
+- pick where the agent runs, which harness it uses, and which model
 - show the transcript, live reasoning, and tool calls
-- start and stop a local OpenAI-compatible server
+- start and stop a local or remote OpenAI-compatible server
 
 Lumen does not phone home. It only connects to endpoints you list in the
 config file, and to whatever a harness you start decides to call.
