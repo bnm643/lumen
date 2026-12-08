@@ -177,6 +177,124 @@ async fn second_prompt_is_queued_while_the_first_is_pending() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn quit_over_the_socket_keeps_the_thread_and_stops_the_harness() {
+    let root = std::env::temp_dir().join(format!("lumen-ctl-{}-quit", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let folder = root.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = root.join("runtime").join("lumen").join("control.sock");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let guard = control::listen(path.clone(), tx).expect("listen");
+    let engine = std::sync::Arc::new(Mutex::new(control::Engine::new(vec![env!(
+        "CARGO_BIN_EXE_fake_acp"
+    )
+    .to_string()])));
+    let worker = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                let value = engine.lock().await.handle(job.request);
+                job.reply.send(value);
+            }
+        })
+    };
+    let created = roundtrip(
+        &path,
+        &serde_json::json!({
+            "cmd": "new",
+            "harness": "agent",
+            "machine": "local",
+            "folder": folder,
+            "prompt": "Read the notes."
+        }),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    let id = created["thread"].as_u64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut saw_user = false;
+    while Instant::now() < deadline && !saw_user {
+        let page = roundtrip(
+            &path,
+            &serde_json::json!({"cmd": "tail", "thread": id, "since": 0}),
+        )
+        .await;
+        saw_user = page["events"].as_array().is_some_and(|events| {
+            events
+                .iter()
+                .any(|event| event["kind"] == "message" && event["role"] == "user")
+        });
+        if !saw_user {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(saw_user, "the prompt was not stored");
+    assert!(engine.lock().await.harness_running(id));
+    let quit = roundtrip(&path, &serde_json::json!({"cmd": "quit"})).await;
+    assert_eq!(quit["ok"], true, "{quit}");
+    assert_eq!(quit["quitting"], true);
+    assert!(!engine.lock().await.harness_running(id));
+    let listed = roundtrip(&path, &serde_json::json!({"cmd": "list"})).await;
+    assert_eq!(listed["threads"][0]["id"], id);
+    assert_eq!(listed["threads"][0]["status"], "idle");
+    let page = roundtrip(
+        &path,
+        &serde_json::json!({"cmd": "tail", "thread": id, "since": 0}),
+    )
+    .await;
+    assert!(page["events"].as_array().is_some_and(|events| {
+        events
+            .iter()
+            .any(|event| event["kind"] == "message" && event["role"] == "user")
+    }));
+    drop(guard);
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn open_dry_run_prints_the_launch_command() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lumen"))
+        .args(["ctl", "open", "--dry-run"])
+        .output()
+        .expect("dry-run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["dry_run"], true);
+    let argv = value["argv"].as_array().expect("argv");
+    let argv: Vec<&str> = argv.iter().filter_map(|item| item.as_str()).collect();
+    assert!(
+        argv.first() == Some(&"systemd-run") || argv.first() == Some(&"setsid"),
+        "{argv:?}"
+    );
+    assert!(argv.iter().any(|arg| *arg == "--control-socket"));
+    assert!(argv.iter().any(|arg| arg.contains("lumen")));
+    if argv.first() == Some(&"systemd-run") {
+        assert!(argv.iter().any(|arg| *arg == "--user"));
+        assert!(argv.iter().any(|arg| *arg == "--collect"));
+        assert!(argv.iter().any(|arg| arg.starts_with("--unit=lumen-gui-")));
+    }
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_lumen"))
+        .args(["ctl", "help"])
+        .output()
+        .expect("help");
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("lumen ctl open"));
+    assert!(text.contains("lumen ctl quit"));
+    let flag = std::process::Command::new(env!("CARGO_BIN_EXE_lumen"))
+        .args(["ctl", "--help"])
+        .output()
+        .expect("help flag");
+    assert!(flag.status.success());
+}
+
 async fn roundtrip(path: &PathBuf, request: &Value) -> Value {
     let path = path.clone();
     let request = request.clone();

@@ -473,22 +473,44 @@ sends those requests to the running instance and prints the JSON response.
 It exits non-zero when Lumen is not running or the socket is disabled.
 
 ```
+lumen ctl help
 lumen ctl list
-lumen ctl new --harness agent --machine gpu-box --folder /home/user/project --title "Notes" --prompt "Read the notes."
+lumen ctl list-models
+lumen ctl new --harness agent --machine local --folder /home/user/project --model model-a --endpoint endpoint-a --title "Notes" --prompt "Read the notes."
 lumen ctl send 4 "Continue from the last note."
 lumen ctl status 4
 lumen ctl tail 4 --since 0
 lumen ctl tail 4 --follow
 lumen ctl stop 4
 lumen ctl close 4
+lumen ctl open
+lumen ctl open --dry-run
+lumen ctl quit
+lumen ctl quit --force
+lumen ctl restart
 ```
 
-`machine` is `local` or a `[[machines]]` id such as `gpu-box`. `new` checks
-the folder the same way the window does, and rejects an empty path, a
-relative path, and home. A busy thread queues the next prompt. `tail`
-returns transcript events newer than `since`: messages, tool calls, and
-status changes. `close` stops that thread's process and keeps the
-transcript.
+`machine` is `local` or a configured machine id. `new` checks the folder
+the same way the window does, and rejects an empty path, a relative path,
+and home. `--model` and `--endpoint` are optional. When either is set, it
+must match `list-models`. The thread keeps that choice. A background start
+uses it, and does not copy the endpoint selected in the window. Omit both
+to leave the model and endpoint empty.
+
+A busy thread queues the next prompt. `tail` returns transcript events
+newer than `since`: messages, tool calls, and status changes. `close`
+stops that thread's process and keeps the transcript.
+
+`open` starts the window in the running graphical session when none is
+running. It reads `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR`,
+`DBUS_SESSION_BUS_ADDRESS`, and `XDG_SESSION_TYPE` from
+`systemctl --user show-environment` when the caller does not have them,
+and keeps `Environment=` entries from the desktop file. It prefers
+`systemd-run --user` and falls back to `setsid` with `nohup`. `--dry-run`
+prints that command and does not start the window. A second launch focuses
+the existing window. `quit` asks it to save threads and transcripts, stop
+harness processes, and exit. `--force` is only for Lumen's own process.
+`restart` quits, then opens, and keeps the transcripts.
 
 A thread opened this way shows a remote badge in the thread list and on
 its Overview tile. You can type into it, stop it, or restart it, and

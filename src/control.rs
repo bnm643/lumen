@@ -32,12 +32,32 @@ pub struct Request {
     pub folder: String,
     pub title: String,
     pub prompt: String,
+    pub model: String,
+    pub endpoint: String,
     pub since: u64,
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Self {
+            cmd: String::new(),
+            thread: None,
+            harness: String::new(),
+            machine: String::new(),
+            folder: String::new(),
+            title: String::new(),
+            prompt: String::new(),
+            model: String::new(),
+            endpoint: String::new(),
+            since: 0,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Reply {
     slot: Arc<std::sync::Mutex<Option<oneshot::Sender<Value>>>>,
+    flushed: Arc<std::sync::Mutex<Option<oneshot::Receiver<()>>>>,
 }
 
 impl Reply {
@@ -47,6 +67,11 @@ impl Reply {
                 let _ = tx.send(value);
             }
         }
+    }
+
+    /// Receiver that completes after the socket write for this reply.
+    pub fn take_flushed(&self) -> Option<oneshot::Receiver<()>> {
+        self.flushed.lock().ok().and_then(|mut slot| slot.take())
     }
 }
 
@@ -127,6 +152,10 @@ struct RawRequest {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
     since: Option<u64>,
 }
 
@@ -139,6 +168,8 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
     let folder = raw.folder.unwrap_or_default().trim().to_string();
     let title = raw.title.unwrap_or_default().trim().to_string();
     let prompt = raw.prompt.unwrap_or_default();
+    let model = raw.model.unwrap_or_default().trim().to_string();
+    let endpoint = raw.endpoint.unwrap_or_default().trim().to_string();
     let request = Request {
         cmd: cmd.clone(),
         thread: raw.thread,
@@ -147,11 +178,12 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
         folder,
         title,
         prompt,
+        model,
+        endpoint,
         since: raw.since.unwrap_or(0),
     };
     match cmd.as_str() {
-        "list" => Ok(request),
-        "status" => Ok(request),
+        "list" | "list-models" | "status" | "quit" | "focus" => Ok(request),
         "new" => {
             if request.harness.is_empty() {
                 return Err("harness is required".into());
@@ -317,10 +349,12 @@ async fn talk(stream: tokio::net::UnixStream, incoming: mpsc::UnboundedSender<Jo
             }
         };
         let (tx, rx) = oneshot::channel();
+        let (flushed_tx, flushed_rx) = oneshot::channel();
         let job = Job {
             request,
             reply: Reply {
                 slot: Arc::new(std::sync::Mutex::new(Some(tx))),
+                flushed: Arc::new(std::sync::Mutex::new(Some(flushed_rx))),
             },
         };
         if incoming.send(job).is_err() {
@@ -331,7 +365,9 @@ async fn talk(stream: tokio::net::UnixStream, incoming: mpsc::UnboundedSender<Jo
             Ok(value) => value,
             Err(_) => failure(NOT_RUNNING),
         };
-        if write_value(&mut write, &value).await.is_err() {
+        let wrote = write_value(&mut write, &value).await.is_ok();
+        let _ = flushed_tx.send(());
+        if !wrote {
             break;
         }
     }
@@ -350,24 +386,47 @@ where
 pub struct Cli {
     pub request: Request,
     pub follow: bool,
+    pub help: bool,
+    pub dry_run: bool,
+    pub force: bool,
 }
 
 pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
+    if args.is_empty() {
+        return Err(usage());
+    }
+    if args.first().map(String::as_str) == Some("help")
+        || args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
+        return Ok(Cli {
+            request: Request::default(),
+            follow: false,
+            help: true,
+            dry_run: false,
+            force: false,
+        });
+    }
     let mut args = args.iter().map(String::as_str).peekable();
     let Some(cmd) = args.next() else {
         return Err(usage());
     };
     let mut follow = false;
+    let mut dry_run = false;
+    let mut force = false;
     let mut since = 0_u64;
     let mut harness = String::new();
     let mut machine = String::new();
     let mut folder = String::new();
     let mut title = String::new();
     let mut prompt = String::new();
+    let mut model = String::new();
+    let mut endpoint = String::new();
     let mut words = Vec::new();
     while let Some(arg) = args.next() {
         match arg {
             "--follow" => follow = true,
+            "--dry-run" => dry_run = true,
+            "--force" => force = true,
             "--since" => {
                 let value = args
                     .next()
@@ -406,6 +465,18 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     .ok_or_else(|| "missing value for --prompt".to_string())?
                     .to_string();
             }
+            "--model" => {
+                model = args
+                    .next()
+                    .ok_or_else(|| "missing value for --model".to_string())?
+                    .to_string();
+            }
+            "--endpoint" => {
+                endpoint = args
+                    .next()
+                    .ok_or_else(|| "missing value for --endpoint".to_string())?
+                    .to_string();
+            }
             other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
             other => words.push(other.to_string()),
         }
@@ -413,91 +484,65 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
     if follow && cmd != "tail" {
         return Err("--follow is only valid for tail".into());
     }
-    let request = match cmd {
-        "list" => {
+    if dry_run && !matches!(cmd, "open" | "restart") {
+        return Err("--dry-run is only valid for open and restart".into());
+    }
+    if force && cmd != "quit" {
+        return Err("--force is only valid for quit".into());
+    }
+    let mut thread = None;
+    match cmd {
+        "list" | "list-models" | "open" | "quit" | "restart" => {
             if !words.is_empty() {
                 return Err(usage());
-            }
-            Request {
-                cmd: "list".into(),
-                thread: None,
-                harness,
-                machine,
-                folder,
-                title,
-                prompt,
-                since,
             }
         }
         "status" => {
             if words.len() > 1 {
                 return Err(usage());
             }
-            Request {
-                cmd: "status".into(),
-                thread: words.first().map(|text| parse_id(text)).transpose()?,
-                harness,
-                machine,
-                folder,
-                title,
-                prompt,
-                since,
-            }
+            thread = words.first().map(|text| parse_id(text)).transpose()?;
         }
         "new" => {
             if !words.is_empty() {
                 return Err(usage());
-            }
-            Request {
-                cmd: "new".into(),
-                thread: None,
-                harness,
-                machine,
-                folder,
-                title,
-                prompt,
-                since,
             }
         }
         "send" => {
             if words.is_empty() {
                 return Err("thread is required".into());
             }
-            let id = parse_id(&words[0])?;
-            let text = if prompt.is_empty() {
-                words[1..].join(" ")
-            } else {
-                prompt.clone()
-            };
-            Request {
-                cmd: "send".into(),
-                thread: Some(id),
-                harness,
-                machine,
-                folder,
-                title,
-                prompt: text,
-                since,
+            thread = Some(parse_id(&words[0])?);
+            if prompt.is_empty() {
+                prompt = words[1..].join(" ");
             }
         }
         "tail" | "stop" | "close" => {
             if words.len() != 1 {
                 return Err("thread is required".into());
             }
-            Request {
-                cmd: cmd.into(),
-                thread: Some(parse_id(&words[0])?),
-                harness,
-                machine,
-                folder,
-                title,
-                prompt,
-                since,
-            }
+            thread = Some(parse_id(&words[0])?);
         }
         other => return Err(format!("unknown command {other}")),
-    };
-    Ok(Cli { request, follow })
+    }
+    Ok(Cli {
+        request: Request {
+            cmd: cmd.into(),
+            thread,
+            harness,
+            machine,
+            folder,
+            title,
+            prompt,
+            model,
+            endpoint,
+            since,
+        },
+        follow,
+        help: false,
+        dry_run,
+        force,
+    })
 }
 
 fn parse_id(text: &str) -> Result<u64, String> {
@@ -508,13 +553,18 @@ fn parse_id(text: &str) -> Result<u64, String> {
 fn usage() -> String {
     "\
 Usage:
+  lumen ctl help
   lumen ctl list
-  lumen ctl new --harness NAME --machine local --folder PATH [--title TEXT] [--prompt TEXT]
+  lumen ctl list-models
+  lumen ctl new --harness NAME --machine local --folder PATH [--model ID] [--endpoint ID] [--title TEXT] [--prompt TEXT]
   lumen ctl send THREAD PROMPT
   lumen ctl status [THREAD]
   lumen ctl tail THREAD [--since N] [--follow]
   lumen ctl stop THREAD
-  lumen ctl close THREAD"
+  lumen ctl close THREAD
+  lumen ctl open [--dry-run]
+  lumen ctl quit [--force]
+  lumen ctl restart [--dry-run]"
         .into()
 }
 
@@ -526,6 +576,20 @@ pub fn ctl(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if cli.help {
+        println!("{}", usage());
+        return 0;
+    }
+    match cli.request.cmd.as_str() {
+        "open" => return open_command(cli.dry_run),
+        "quit" => return quit_command(cli.force),
+        "restart" => return restart_command(cli.dry_run),
+        _ => {}
+    }
+    talk_socket(&cli)
+}
+
+fn talk_socket(cli: &Cli) -> i32 {
     let path = match socket_path() {
         Ok(path) => path,
         Err(_) => {
@@ -626,6 +690,12 @@ fn request_json(request: &Request) -> Value {
     if !request.prompt.is_empty() {
         map.insert("prompt".into(), json!(request.prompt));
     }
+    if !request.model.is_empty() {
+        map.insert("model".into(), json!(request.model));
+    }
+    if !request.endpoint.is_empty() {
+        map.insert("endpoint".into(), json!(request.endpoint));
+    }
     if request.since != 0 {
         map.insert("since".into(), json!(request.since));
     }
@@ -637,11 +707,864 @@ fn write_line(stream: &mut std::os::unix::net::UnixStream, line: &str) -> std::i
     stream.flush()
 }
 
+const SESSION_KEYS: &[&str] = &[
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_SESSION_TYPE",
+];
+
+/// One harness the controller may name, with the models already known for it.
+#[derive(Clone, Debug)]
+pub struct HarnessChoice {
+    pub id: String,
+    pub label: String,
+    pub accepts_endpoints: bool,
+    pub accepts_native: bool,
+    pub native: Vec<String>,
+}
+
+/// One configured endpoint and the model ids known for it.
+#[derive(Clone, Debug)]
+pub struct EndpointChoice {
+    pub id: String,
+    pub label: String,
+    pub base_url: String,
+    pub models: Vec<String>,
+}
+
+/// Harnesses and endpoints a `new` request is checked against.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub harnesses: Vec<HarnessChoice>,
+    pub endpoints: Vec<EndpointChoice>,
+}
+
+/// The model and endpoint stored on a thread. Empty means the harness default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSelection {
+    pub harness_id: String,
+    pub harness_label: String,
+    pub model: String,
+    pub endpoint_id: String,
+    pub base_url: String,
+}
+
+/// Resolve `harness`, `endpoint`, and `model` against the catalog.
+///
+/// An empty catalog accepts a harness name with no model and no endpoint, so
+/// the headless test double can start without a window. A non-empty catalog
+/// rejects unknown names. Neither field is filled from a window picker.
+pub fn resolve_selection(
+    catalog: &Catalog,
+    harness: &str,
+    endpoint: &str,
+    model: &str,
+) -> Result<ResolvedSelection, String> {
+    let harness = harness.trim();
+    let endpoint = endpoint.trim();
+    let model = model.trim();
+    if catalog.harnesses.is_empty() {
+        if !endpoint.is_empty() {
+            return Err("unknown endpoint".into());
+        }
+        if !model.is_empty() {
+            return Err("unknown model".into());
+        }
+        return Ok(ResolvedSelection {
+            harness_id: harness.into(),
+            harness_label: harness.into(),
+            model: String::new(),
+            endpoint_id: String::new(),
+            base_url: String::new(),
+        });
+    }
+    let choice = catalog
+        .harnesses
+        .iter()
+        .find(|item| item.id == harness || item.label == harness)
+        .ok_or_else(|| "unknown harness".to_string())?;
+    if endpoint.is_empty() && model.is_empty() {
+        return Ok(ResolvedSelection {
+            harness_id: choice.id.clone(),
+            harness_label: choice.label.clone(),
+            model: String::new(),
+            endpoint_id: String::new(),
+            base_url: String::new(),
+        });
+    }
+    if !endpoint.is_empty() {
+        if !choice.accepts_endpoints {
+            return Err("harness does not use endpoints".into());
+        }
+        let found = catalog
+            .endpoints
+            .iter()
+            .find(|item| item.id == endpoint || item.label == endpoint)
+            .ok_or_else(|| "unknown endpoint".to_string())?;
+        if !model.is_empty() && !found.models.iter().any(|item| item == model) {
+            return Err("unknown model".into());
+        }
+        return Ok(ResolvedSelection {
+            harness_id: choice.id.clone(),
+            harness_label: choice.label.clone(),
+            model: model.into(),
+            endpoint_id: found.id.clone(),
+            base_url: found.base_url.clone(),
+        });
+    }
+    if choice.accepts_native && choice.native.iter().any(|item| item == model) {
+        return Ok(ResolvedSelection {
+            harness_id: choice.id.clone(),
+            harness_label: choice.label.clone(),
+            model: model.into(),
+            endpoint_id: String::new(),
+            base_url: String::new(),
+        });
+    }
+    if choice.accepts_endpoints {
+        let hits: Vec<&EndpointChoice> = catalog
+            .endpoints
+            .iter()
+            .filter(|item| item.models.iter().any(|known| known == model))
+            .collect();
+        if hits.len() == 1 {
+            return Ok(ResolvedSelection {
+                harness_id: choice.id.clone(),
+                harness_label: choice.label.clone(),
+                model: model.into(),
+                endpoint_id: hits[0].id.clone(),
+                base_url: hits[0].base_url.clone(),
+            });
+        }
+        if hits.len() > 1 {
+            return Err("endpoint is required".into());
+        }
+    }
+    Err("unknown model".into())
+}
+
+/// Rows a controller can pass back to `new`.
+pub fn list_model_rows(catalog: &Catalog) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for harness in &catalog.harnesses {
+        if harness.accepts_endpoints {
+            for endpoint in &catalog.endpoints {
+                if endpoint.models.is_empty() {
+                    rows.push(json!({
+                        "harness": harness.id,
+                        "endpoint": endpoint.id,
+                        "model": "",
+                    }));
+                } else {
+                    for model in &endpoint.models {
+                        rows.push(json!({
+                            "harness": harness.id,
+                            "endpoint": endpoint.id,
+                            "model": model,
+                        }));
+                    }
+                }
+            }
+        }
+        if harness.accepts_native {
+            if harness.native.is_empty() {
+                rows.push(json!({
+                    "harness": harness.id,
+                    "endpoint": "",
+                    "model": "",
+                }));
+            } else {
+                for model in &harness.native {
+                    rows.push(json!({
+                        "harness": harness.id,
+                        "endpoint": "",
+                        "model": model,
+                    }));
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// `KEY=VALUE` lines, as printed by `systemctl --user show-environment`.
+pub fn parse_environment(text: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            continue;
+        }
+        pairs.push((key.to_string(), value.to_string()));
+    }
+    pairs
+}
+
+/// Fill the graphical session keys from `systemd` when `current` lacks them.
+/// A non-empty value already in `current` is kept. Other variables are ignored.
+pub fn merge_session_env(
+    current: &[(String, String)],
+    systemd: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut merged = Vec::new();
+    for key in SESSION_KEYS {
+        let current_value = current
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("");
+        let systemd_value = systemd
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("");
+        let value = if !current_value.is_empty() {
+            current_value
+        } else {
+            systemd_value
+        };
+        if !value.is_empty() {
+            merged.push(((*key).to_string(), value.to_string()));
+        }
+    }
+    merged
+}
+
+/// `Environment=` entries from a desktop file. Values may be quoted.
+pub fn desktop_environment(text: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("Environment=") else {
+            continue;
+        };
+        pairs.extend(split_desktop_env(rest));
+    }
+    pairs
+}
+
+fn split_desktop_env(rest: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut token = String::new();
+    let mut quoted = false;
+    for ch in rest.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            ' ' | '\t' if !quoted => {
+                if let Some(pair) = split_env_pair(&token) {
+                    pairs.push(pair);
+                }
+                token.clear();
+            }
+            _ => token.push(ch),
+        }
+    }
+    if let Some(pair) = split_env_pair(&token) {
+        pairs.push(pair);
+    }
+    pairs
+}
+
+fn split_env_pair(token: &str) -> Option<(String, String)> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let (key, value) = token.split_once('=')?;
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    Some((key.to_string(), value.to_string()))
+}
+
+/// What `open` would launch. `env` is only the session keys and desktop entries.
+pub struct OpenRequest<'a> {
+    pub exe: &'a str,
+    pub current: &'a [(String, String)],
+    pub systemd: &'a [(String, String)],
+    pub desktop: &'a [(String, String)],
+    pub prefer_systemd: bool,
+    pub unit: &'a str,
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenPlan {
+    pub argv: Vec<String>,
+    pub fallback_argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub systemd: bool,
+}
+
+pub fn plan_open(request: &OpenRequest<'_>) -> OpenPlan {
+    let mut env = merge_session_env(request.current, request.systemd);
+    for (key, value) in request.desktop {
+        if env.iter().any(|(name, _)| name == key) {
+            continue;
+        }
+        env.push((key.clone(), value.clone()));
+    }
+    let fallback_argv = vec![
+        "setsid".into(),
+        "nohup".into(),
+        request.exe.into(),
+        "--control-socket".into(),
+    ];
+    let mut argv = vec![
+        "systemd-run".into(),
+        "--user".into(),
+        "--collect".into(),
+        format!("--unit={}", request.unit),
+    ];
+    for (key, value) in &env {
+        argv.push(format!("--setenv={key}={value}"));
+    }
+    argv.push("--".into());
+    argv.push(request.exe.into());
+    argv.push("--control-socket".into());
+    OpenPlan {
+        argv: if request.prefer_systemd {
+            argv
+        } else {
+            fallback_argv.clone()
+        },
+        fallback_argv,
+        env,
+        systemd: request.prefer_systemd,
+    }
+}
+
+/// True when `argv0` of `bytes` (NUL-separated) is the `lumen` binary.
+pub fn cmdline_names_lumen(bytes: &[u8]) -> bool {
+    bytes.split(|byte| *byte == 0).any(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(part);
+        Path::new(text.as_ref())
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some("lumen")
+    })
+}
+
+/// Holds `$XDG_RUNTIME_DIR/lumen/lumen.pid` until this process exits.
+pub struct InstanceLock {
+    path: Option<PathBuf>,
+    pid: u32,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            if read_pid(path) == Some(self.pid) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Take the single-instance pid file. `Err` means another Lumen still owns it.
+pub fn claim_instance() -> Result<InstanceLock, ()> {
+    let Ok(socket) = socket_path() else {
+        return Ok(InstanceLock {
+            path: None,
+            pid: std::process::id(),
+        });
+    };
+    let Some(dir) = socket.parent() else {
+        return Ok(InstanceLock {
+            path: None,
+            pid: std::process::id(),
+        });
+    };
+    if ensure_runtime_dir(dir).is_err() {
+        return Ok(InstanceLock {
+            path: None,
+            pid: std::process::id(),
+        });
+    }
+    let path = dir.join("lumen.pid");
+    for _ in 0..2 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                let pid = std::process::id();
+                let _ = writeln!(file, "{pid}");
+                let _ = file.flush();
+                return Ok(InstanceLock {
+                    path: Some(path),
+                    pid,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !pid_file_is_stale(&path) {
+                    return Err(());
+                }
+                let _ = fs::remove_file(&path);
+            }
+            Err(_) => {
+                return Ok(InstanceLock {
+                    path: None,
+                    pid: std::process::id(),
+                });
+            }
+        }
+    }
+    Err(())
+}
+
+fn pid_file_is_stale(path: &Path) -> bool {
+    for _ in 0..10 {
+        match read_pid(path) {
+            Some(pid) => return !lumen_process(pid),
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    false
+}
+
+fn lumen_process(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    process_alive(pid) && read_cmdline(pid).is_some_and(|bytes| cmdline_names_lumen(&bytes))
+}
+
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn read_cmdline(pid: u32) -> Option<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/cmdline")).ok()
+}
+
+fn read_pid(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn ensure_runtime_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(dir)
+        .map_err(|err| err.to_string())?
+        .permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(dir, perms).map_err(|err| err.to_string())
+}
+
+/// Ask the running instance to raise its window. Failure is a no-op.
+pub fn request_focus() -> bool {
+    let request = Request {
+        cmd: "focus".into(),
+        ..Request::default()
+    };
+    socket_roundtrip(&request, Duration::from_millis(800))
+        .is_ok_and(|value| value.get("ok").and_then(|item| item.as_bool()) == Some(true))
+}
+
+fn open_command(dry_run: bool) -> i32 {
+    let plan = match session_plan() {
+        Ok(plan) => plan,
+        Err(error) => {
+            println!("{}", json!({ "ok": false, "error": error }));
+            return 1;
+        }
+    };
+    if dry_run {
+        println!(
+            "{}",
+            serde_json::to_string(&plan_value(&plan)).unwrap_or_else(|_| "{}".into())
+        );
+        return 0;
+    }
+    let Some(runtime) = plan
+        .env
+        .iter()
+        .find(|(key, _)| key == "XDG_RUNTIME_DIR")
+        .map(|(_, value)| value.clone())
+    else {
+        println!(
+            "{}",
+            json!({ "ok": false, "error": "graphical session runtime directory was not found" })
+        );
+        return 1;
+    };
+    let socket = PathBuf::from(runtime).join("lumen").join("control.sock");
+    if let Some(value) = already_running(&socket) {
+        println!("{}", serde_json::to_string(&value).unwrap_or_default());
+        return 0;
+    }
+    let current: Vec<(String, String)> = std::env::vars().collect();
+    if let Err(error) = launch_plan(&plan, &current) {
+        println!("{}", json!({ "ok": false, "error": error }));
+        return 1;
+    }
+    match wait_for_socket(&socket, Duration::from_secs(15)) {
+        Ok(value) => {
+            println!("{}", serde_json::to_string(&value).unwrap_or_default());
+            0
+        }
+        Err(error) => {
+            println!("{}", json!({ "ok": false, "error": error }));
+            1
+        }
+    }
+}
+
+fn quit_command(force: bool) -> i32 {
+    let request = Request {
+        cmd: "quit".into(),
+        ..Request::default()
+    };
+    match socket_roundtrip(&request, Duration::from_secs(8)) {
+        Ok(value) => {
+            println!(
+                "{}",
+                serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
+            );
+            if value.get("ok").and_then(|item| item.as_bool()) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(error) if force => force_quit(&error),
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
+fn restart_command(dry_run: bool) -> i32 {
+    if dry_run {
+        return open_command(true);
+    }
+    let socket = match session_socket() {
+        Ok(path) => path,
+        Err(error) => {
+            println!("{}", json!({ "ok": false, "error": error }));
+            return 1;
+        }
+    };
+    if already_running(&socket).is_some() {
+        if quit_command(false) != 0 {
+            return 1;
+        }
+        if !wait_until_stopped(&socket, Duration::from_secs(8)) {
+            println!(
+                "{}",
+                json!({ "ok": false, "error": "the running instance did not exit" })
+            );
+            return 1;
+        }
+    }
+    open_command(false)
+}
+
+fn session_plan() -> Result<OpenPlan, String> {
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let current: Vec<(String, String)> = std::env::vars().collect();
+    let systemd = parse_environment(&systemd_environment());
+    let desktop = desktop_environment(include_str!("../data/app.lumen.AgentViewer.desktop"));
+    let unit = unit_name();
+    Ok(plan_open(&OpenRequest {
+        exe: &exe.to_string_lossy(),
+        current: &current,
+        systemd: &systemd,
+        desktop: &desktop,
+        prefer_systemd: systemd_run_available(),
+        unit: &unit,
+    }))
+}
+
+fn session_socket() -> Result<PathBuf, String> {
+    let plan = session_plan()?;
+    let runtime = plan
+        .env
+        .iter()
+        .find(|(key, _)| key == "XDG_RUNTIME_DIR")
+        .map(|(_, value)| value.clone())
+        .ok_or_else(|| "graphical session runtime directory was not found".to_string())?;
+    Ok(PathBuf::from(runtime).join("lumen").join("control.sock"))
+}
+
+fn unit_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("lumen-gui-{}-{nanos}", std::process::id())
+}
+
+fn systemd_environment() -> String {
+    match std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+fn systemd_run_available() -> bool {
+    std::process::Command::new("systemd-run")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn plan_value(plan: &OpenPlan) -> Value {
+    let mut env = serde_json::Map::new();
+    for (key, value) in &plan.env {
+        env.insert(key.clone(), json!(value));
+    }
+    json!({
+        "ok": true,
+        "dry_run": true,
+        "systemd": plan.systemd,
+        "argv": plan.argv,
+        "env": Value::Object(env),
+    })
+}
+
+fn launch_plan(plan: &OpenPlan, current: &[(String, String)]) -> Result<(), String> {
+    if plan.systemd && spawn_argv(&plan.argv, None).is_ok() {
+        return Ok(());
+    }
+    let env = overlay_env(current, &plan.env);
+    spawn_argv(&plan.fallback_argv, Some(env))
+}
+
+fn overlay_env(
+    current: &[(String, String)],
+    overlay: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut env = current.to_vec();
+    for (key, value) in overlay {
+        if let Some(slot) = env.iter_mut().find(|(name, _)| name == key) {
+            slot.1.clone_from(value);
+        } else {
+            env.push((key.clone(), value.clone()));
+        }
+    }
+    env
+}
+
+fn spawn_argv(argv: &[String], env: Option<Vec<(String, String)>>) -> Result<(), String> {
+    if argv.is_empty() {
+        return Err("empty command".into());
+    }
+    let mut command = std::process::Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(env) = env {
+        command.env_clear();
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.spawn().map(|_| ()).map_err(|err| err.to_string())
+    } else {
+        let status = command.status().map_err(|err| err.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("systemd-run exited {status}"))
+        }
+    }
+}
+
+fn already_running(socket: &Path) -> Option<Value> {
+    if let Some(status) = socket_status(socket, Duration::from_millis(400)) {
+        if status.get("ok").and_then(|item| item.as_bool()) == Some(true) {
+            return Some(json!({
+                "ok": true,
+                "already_running": true,
+                "pid": status.get("pid").cloned().unwrap_or(Value::Null),
+                "socket": socket,
+            }));
+        }
+    }
+    let pid_file = socket
+        .parent()
+        .map(|dir| dir.join("lumen.pid"))
+        .unwrap_or_else(|| PathBuf::from("lumen.pid"));
+    let pid = read_pid(&pid_file)?;
+    if lumen_process(pid) {
+        Some(json!({
+            "ok": true,
+            "already_running": true,
+            "pid": pid,
+            "socket": socket,
+        }))
+    } else {
+        None
+    }
+}
+
+fn wait_for_socket(path: &Path, timeout: Duration) -> Result<Value, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = socket_status(path, Duration::from_millis(500)) {
+            if status.get("ok").and_then(|item| item.as_bool()) == Some(true) {
+                return Ok(json!({
+                    "ok": true,
+                    "pid": status.get("pid").cloned().unwrap_or(Value::Null),
+                    "socket": path,
+                }));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("timed out waiting for the control socket".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn wait_until_stopped(path: &Path, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let pid_file = path
+        .parent()
+        .map(|dir| dir.join("lumen.pid"))
+        .unwrap_or_else(|| PathBuf::from("lumen.pid"));
+    loop {
+        let socket_up = socket_status(path, Duration::from_millis(200))
+            .is_some_and(|value| value.get("ok").and_then(|item| item.as_bool()) == Some(true));
+        let pid_alive = read_pid(&pid_file).is_some_and(lumen_process);
+        if !socket_up && !pid_alive {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn force_quit(socket_error: &str) -> i32 {
+    let path = match socket_path() {
+        Ok(path) => path
+            .parent()
+            .map(|dir| dir.join("lumen.pid"))
+            .unwrap_or_else(|| PathBuf::from("lumen.pid")),
+        Err(_) => {
+            eprintln!("{socket_error}");
+            return 1;
+        }
+    };
+    let Some(pid) = read_pid(&path) else {
+        eprintln!("{NOT_RUNNING}");
+        return 1;
+    };
+    if !signal_lumen(pid, libc::SIGTERM) {
+        eprintln!("refusing to signal a process that is not Lumen");
+        return 1;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if !process_alive(pid) {
+            let _ = fs::remove_file(&path);
+            println!("{}", json!({ "ok": true, "forced": true, "pid": pid }));
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if process_alive(pid) && !signal_lumen(pid, libc::SIGKILL) {
+        eprintln!("refusing to signal a process that is not Lumen");
+        return 1;
+    }
+    let _ = fs::remove_file(&path);
+    println!("{}", json!({ "ok": true, "forced": true, "pid": pid }));
+    0
+}
+
+fn signal_lumen(pid: u32, signal: i32) -> bool {
+    if !lumen_process(pid) {
+        return false;
+    }
+    unsafe { libc::kill(pid as i32, signal) == 0 }
+}
+
+fn socket_roundtrip(request: &Request, timeout: Duration) -> Result<Value, String> {
+    let path = socket_path().map_err(|_| NOT_RUNNING.to_string())?;
+    roundtrip_at(&path, &request_json(request), timeout)
+}
+
+fn socket_status(path: &Path, timeout: Duration) -> Option<Value> {
+    roundtrip_at(path, &json!({ "cmd": "status" }), timeout).ok()
+}
+
+fn roundtrip_at(path: &Path, body: &Value, timeout: Duration) -> Result<Value, String> {
+    let stream =
+        std::os::unix::net::UnixStream::connect(path).map_err(|_| NOT_RUNNING.to_string())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|err| err.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|err| err.to_string())?;
+    let line = serde_json::to_string(body).map_err(|err| err.to_string())?;
+    let mut reader = std::io::BufReader::new(stream);
+    write_line(reader.get_mut(), &line).map_err(|err| err.to_string())?;
+    let mut response = String::new();
+    reader
+        .read_line(&mut response)
+        .map_err(|err| err.to_string())?;
+    if response.trim().is_empty() {
+        return Err(NOT_RUNNING.into());
+    }
+    serde_json::from_str(response.trim())
+        .map_err(|_| "control socket returned malformed JSON".into())
+}
+
 /// Headless stand-in used by the socket test. It speaks the same commands and
 /// runs one local ACP harness. The window applies the same commands to live
 /// threads, including a remote machine's `ssh test -d` check.
 pub struct Engine {
     command: Vec<String>,
+    catalog: Catalog,
     next: u64,
     threads: Vec<Slot>,
 }
@@ -652,6 +1575,9 @@ struct Slot {
     harness: String,
     machine: String,
     folder: String,
+    model: String,
+    endpoint: String,
+    base_url: String,
     origin: String,
     status: String,
     cmd: Option<mpsc::UnboundedSender<crate::events::PromptCmd>>,
@@ -667,20 +1593,42 @@ struct Slot {
 
 impl Engine {
     pub fn new(command: Vec<String>) -> Self {
+        Self::with_catalog(command, Catalog::default())
+    }
+
+    pub fn with_catalog(command: Vec<String>, catalog: Catalog) -> Self {
         Self {
             command,
+            catalog,
             next: 1,
             threads: Vec::new(),
         }
+    }
+
+    /// The launch a background start would use for this thread.
+    pub fn planned_launch(&self, id: u64) -> Option<crate::events::SessionLaunch> {
+        self.threads
+            .iter()
+            .find(|slot| slot.id == id)
+            .map(|slot| self.launch_for(slot))
+    }
+
+    pub fn harness_running(&self, id: u64) -> bool {
+        self.threads
+            .iter()
+            .find(|slot| slot.id == id)
+            .is_some_and(|slot| slot.alive && slot.cmd.is_some())
     }
 
     pub fn handle(&mut self, request: Request) -> Value {
         self.drain_all();
         match request.cmd.as_str() {
             "list" => success(json!({ "threads": self.snapshots() })),
+            "list-models" => success(json!({ "models": list_model_rows(&self.catalog) })),
             "status" => match request.thread {
                 None => success(json!({
                     "running": true,
+                    "pid": std::process::id(),
                     "threads": self.threads.len(),
                 })),
                 Some(id) => match self
@@ -697,6 +1645,8 @@ impl Engine {
             "tail" => self.tail(request),
             "stop" => self.stop(request),
             "close" => self.close(request),
+            "quit" => self.quit(),
+            "focus" => success(json!({ "focused": true })),
             other => failure(format!("unknown command {other}")),
         }
     }
@@ -711,6 +1661,15 @@ impl Engine {
         if self.command.is_empty() {
             return failure("harness command is empty");
         }
+        let resolved = match resolve_selection(
+            &self.catalog,
+            &request.harness,
+            &request.endpoint,
+            &request.model,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => return failure(error),
+        };
         let id = self.next;
         self.next += 1;
         let prompt = request.prompt.clone();
@@ -721,9 +1680,12 @@ impl Engine {
             } else {
                 request.title
             },
-            harness: request.harness,
+            harness: resolved.harness_label,
             machine: request.machine,
             folder: request.folder,
+            model: resolved.model,
+            endpoint: resolved.endpoint_id,
+            base_url: resolved.base_url,
             origin: "remote".into(),
             status: "idle".into(),
             cmd: None,
@@ -740,12 +1702,8 @@ impl Engine {
             let sent = self.send(Request {
                 cmd: "send".into(),
                 thread: Some(id),
-                harness: String::new(),
-                machine: String::new(),
-                folder: String::new(),
-                title: String::new(),
                 prompt,
-                since: 0,
+                ..Request::default()
             });
             if sent.get("ok") != Some(&json!(true)) {
                 return sent;
@@ -850,29 +1808,33 @@ impl Engine {
         let Some(slot) = self.threads.iter_mut().find(|slot| slot.id == id) else {
             return failure("unknown thread");
         };
-        slot.pending = None;
-        slot.queue.clear();
-        slot.turn = false;
-        slot.alive = false;
-        slot.status = "idle".into();
-        if let Some(tx) = slot.cmd.take() {
-            let _ = tx.send(crate::events::PromptCmd::Cancel);
-            let _ = tx.send(crate::events::PromptCmd::Shutdown);
-        }
-        note(slot, json!({ "kind": "status", "status": "idle" }));
+        shutdown_slot(slot);
         success(json!({ "thread": id, "closed": true }))
     }
 
+    fn quit(&mut self) -> Value {
+        for slot in &mut self.threads {
+            shutdown_slot(slot);
+        }
+        success(json!({ "quitting": true }))
+    }
+
+    fn launch_for(&self, slot: &Slot) -> crate::events::SessionLaunch {
+        crate::events::SessionLaunch {
+            command: self.command.clone(),
+            work_dir: PathBuf::from(&slot.folder),
+            always_approve: true,
+            model: slot.model.clone(),
+            endpoint_id: slot.endpoint.clone(),
+            base_url: slot.base_url.clone(),
+            ..crate::events::SessionLaunch::default()
+        }
+    }
+
     fn spawn(&mut self, index: usize) -> Result<(), String> {
-        let folder = self.threads[index].folder.clone();
+        let launch = self.launch_for(&self.threads[index]);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        let launch = crate::events::SessionLaunch {
-            command: self.command.clone(),
-            work_dir: PathBuf::from(&folder),
-            always_approve: true,
-            ..crate::events::SessionLaunch::default()
-        };
         let driver = crate::harness::load("acp")?;
         driver.start(launch, cmd_rx, ev_tx);
         let slot = &mut self.threads[index];
@@ -901,6 +1863,8 @@ impl Engine {
                     "harness": slot.harness,
                     "machine": slot.machine,
                     "folder": slot.folder,
+                    "model": slot.model,
+                    "endpoint": slot.endpoint,
                     "status": slot.status,
                     "origin": slot.origin,
                 })
@@ -909,14 +1873,35 @@ impl Engine {
     }
 }
 
+fn shutdown_slot(slot: &mut Slot) {
+    slot.pending = None;
+    slot.queue.clear();
+    slot.turn = false;
+    slot.alive = false;
+    slot.status = "idle".into();
+    if let Some(tx) = slot.cmd.take() {
+        let _ = tx.send(crate::events::PromptCmd::Cancel);
+        let _ = tx.send(crate::events::PromptCmd::Shutdown);
+    }
+    note(slot, json!({ "kind": "status", "status": "idle" }));
+}
+
 fn dispatch(slot: &Slot, text: &str) -> Result<(), String> {
     let Some(tx) = &slot.cmd else {
         return Err("thread is not running".into());
     };
+    let mut endpoint = crate::config::EndpointConfig::fallback();
+    if !slot.endpoint.is_empty() {
+        endpoint.id.clone_from(&slot.endpoint);
+        endpoint.label.clone_from(&slot.endpoint);
+        if !slot.base_url.is_empty() {
+            endpoint.base_url.clone_from(&slot.base_url);
+        }
+    }
     tx.send(crate::events::PromptCmd::User {
         text: text.to_string(),
-        model: String::new(),
-        endpoint: crate::config::EndpointConfig::fallback(),
+        model: slot.model.clone(),
+        endpoint,
         request: crate::launch::RequestParams::default(),
     })
     .map_err(|_| "thread is not running".to_string())
@@ -1034,7 +2019,11 @@ fn drain_slot(slot: &mut Slot) {
 
 #[cfg(test)]
 mod tests {
-    use super::{allow_peer, mode_bits, parse_cli, parse_request, prepare, reject_folder};
+    use super::{
+        allow_peer, cmdline_names_lumen, desktop_environment, merge_session_env, mode_bits,
+        parse_cli, parse_environment, parse_request, plan_open, prepare, reject_folder,
+        resolve_selection, Catalog, EndpointChoice, HarnessChoice, OpenRequest,
+    };
     use std::io::Write;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
@@ -1149,5 +2138,253 @@ mod tests {
         assert_eq!(send.request.prompt, "Read the notes.");
         assert!(parse_cli(&["tail".into(), "--follow".into()]).is_err());
         assert!(parse_cli(&["list".into(), "--follow".into()]).is_err());
+        let created = parse_cli(&[
+            "new".into(),
+            "--harness".into(),
+            "agent".into(),
+            "--machine".into(),
+            "local".into(),
+            "--folder".into(),
+            "/home/user/project".into(),
+            "--model".into(),
+            "model-a".into(),
+            "--endpoint".into(),
+            "endpoint-a".into(),
+        ])
+        .unwrap();
+        assert_eq!(created.request.model, "model-a");
+        assert_eq!(created.request.endpoint, "endpoint-a");
+        assert!(parse_cli(&["help".into()]).unwrap().help);
+        assert!(parse_cli(&["--help".into()]).unwrap().help);
+        assert!(parse_cli(&["-h".into()]).unwrap().help);
+        let open = parse_cli(&["open".into(), "--dry-run".into()]).unwrap();
+        assert!(open.dry_run);
+        assert_eq!(open.request.cmd, "open");
+        let quit = parse_cli(&["quit".into(), "--force".into()]).unwrap();
+        assert!(quit.force);
+        assert_eq!(quit.request.cmd, "quit");
+        assert_eq!(
+            parse_cli(&["restart".into()]).unwrap().request.cmd,
+            "restart"
+        );
+        assert_eq!(
+            parse_cli(&["list-models".into()]).unwrap().request.cmd,
+            "list-models"
+        );
+        assert!(parse_cli(&["list".into(), "--dry-run".into()]).is_err());
+        assert!(parse_cli(&["open".into(), "--force".into()]).is_err());
+        assert_eq!(super::ctl(&["help".into()]), 0);
+        assert_eq!(super::ctl(&["--help".into()]), 0);
+        let body = parse_request(
+            r#"{"cmd":"new","harness":"agent","machine":"local","folder":"/home/user/project","model":"model-a","endpoint":"endpoint-a"}"#,
+        )
+        .unwrap();
+        assert_eq!(body.model, "model-a");
+        assert_eq!(body.endpoint, "endpoint-a");
+    }
+
+    fn sample_catalog() -> Catalog {
+        Catalog {
+            harnesses: vec![HarnessChoice {
+                id: "agent".into(),
+                label: "Agent".into(),
+                accepts_endpoints: true,
+                accepts_native: true,
+                native: vec!["native-a".into()],
+            }],
+            endpoints: vec![
+                EndpointChoice {
+                    id: "endpoint-a".into(),
+                    label: "Endpoint A".into(),
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    models: vec!["model-a".into()],
+                },
+                EndpointChoice {
+                    id: "endpoint-b".into(),
+                    label: "Endpoint B".into(),
+                    base_url: "http://127.0.0.1:2/v1".into(),
+                    models: vec!["model-b".into()],
+                },
+            ],
+        }
+    }
+
+    fn new_request(folder: &str, model: &str, endpoint: &str) -> super::Request {
+        super::Request {
+            cmd: "new".into(),
+            harness: "agent".into(),
+            machine: "local".into(),
+            folder: folder.into(),
+            model: model.into(),
+            endpoint: endpoint.into(),
+            ..super::Request::default()
+        }
+    }
+
+    #[test]
+    fn two_threads_keep_their_own_models() {
+        let root = scratch("models");
+        let first_dir = root.join("a");
+        let second_dir = root.join("b");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let mut engine = super::Engine::with_catalog(vec!["agent".into()], sample_catalog());
+        let first = engine.handle(new_request(
+            &first_dir.display().to_string(),
+            "model-a",
+            "endpoint-a",
+        ));
+        let second = engine.handle(new_request(
+            &second_dir.display().to_string(),
+            "model-b",
+            "endpoint-b",
+        ));
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(second["ok"], true, "{second}");
+        let launch_a = engine
+            .planned_launch(first["thread"].as_u64().unwrap())
+            .unwrap();
+        let launch_b = engine
+            .planned_launch(second["thread"].as_u64().unwrap())
+            .unwrap();
+        assert_eq!(launch_a.model, "model-a");
+        assert_eq!(launch_a.endpoint_id, "endpoint-a");
+        assert_eq!(launch_a.base_url, "http://127.0.0.1:1/v1");
+        assert_eq!(launch_b.model, "model-b");
+        assert_eq!(launch_b.endpoint_id, "endpoint-b");
+        assert_eq!(launch_b.base_url, "http://127.0.0.1:2/v1");
+        assert_ne!(launch_a.model, launch_b.model);
+        assert_ne!(launch_a.endpoint_id, launch_b.endpoint_id);
+        let unknown = engine.handle(new_request(
+            &first_dir.display().to_string(),
+            "missing",
+            "endpoint-a",
+        ));
+        assert_eq!(unknown["ok"], false);
+        assert_eq!(unknown["error"], "unknown model");
+        let unknown_endpoint = engine.handle(new_request(
+            &first_dir.display().to_string(),
+            "model-a",
+            "missing",
+        ));
+        assert_eq!(unknown_endpoint["error"], "unknown endpoint");
+        let mut other = new_request(&first_dir.display().to_string(), "", "");
+        other.harness = "missing".into();
+        assert_eq!(engine.handle(other)["error"], "unknown harness");
+        let listed = engine.handle(super::Request {
+            cmd: "list".into(),
+            ..super::Request::default()
+        });
+        assert_eq!(listed["threads"].as_array().unwrap().len(), 2);
+        let rows = engine.handle(super::Request {
+            cmd: "list-models".into(),
+            ..super::Request::default()
+        });
+        let models = rows["models"].as_array().unwrap();
+        assert!(models.iter().any(|row| {
+            row["harness"] == "agent"
+                && row["endpoint"] == "endpoint-a"
+                && row["model"] == "model-a"
+        }));
+        assert!(models
+            .iter()
+            .any(|row| row["endpoint"] == "" && row["model"] == "native-a"));
+        let native = resolve_selection(&sample_catalog(), "agent", "", "native-a").unwrap();
+        assert_eq!(native.model, "native-a");
+        assert!(native.endpoint_id.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_env_merge_keeps_caller_values_and_desktop_entries() {
+        let current = vec![
+            ("DISPLAY".into(), ":1".into()),
+            ("WAYLAND_DISPLAY".into(), String::new()),
+            ("SECRET".into(), "token".into()),
+        ];
+        let systemd = parse_environment(
+            "WAYLAND_DISPLAY=wayland-1\nDISPLAY=:2\nXDG_RUNTIME_DIR=/run/user/1000\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nXDG_SESSION_TYPE=wayland\n",
+        );
+        let merged = merge_session_env(&current, &systemd);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key == "DISPLAY")
+                .map(|(_, value)| value.as_str()),
+            Some(":1")
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key == "WAYLAND_DISPLAY")
+                .map(|(_, value)| value.as_str()),
+            Some("wayland-1")
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key == "XDG_RUNTIME_DIR")
+                .map(|(_, value)| value.as_str()),
+            Some("/run/user/1000")
+        );
+        assert!(!merged.iter().any(|(key, _)| key == "SECRET"));
+        let desktop = desktop_environment(
+            "[Desktop Entry]\nExec=lumen\nEnvironment=GPU_DEVICE=card0\nEnvironment=\"EXTRA_DEVICE=card 1\"\n",
+        );
+        assert_eq!(
+            desktop,
+            vec![
+                ("GPU_DEVICE".into(), "card0".into()),
+                ("EXTRA_DEVICE".into(), "card 1".into()),
+            ]
+        );
+        let plan = plan_open(&OpenRequest {
+            exe: "/home/user/bin/lumen",
+            current: &current,
+            systemd: &systemd,
+            desktop: &desktop,
+            prefer_systemd: true,
+            unit: "lumen-gui-test",
+        });
+        assert!(plan.systemd);
+        assert_eq!(plan.argv[0], "systemd-run");
+        assert!(plan.argv.iter().any(|arg| arg == "--user"));
+        assert!(plan.argv.iter().any(|arg| arg == "--collect"));
+        assert!(plan.argv.iter().any(|arg| arg == "--unit=lumen-gui-test"));
+        assert!(plan
+            .argv
+            .iter()
+            .any(|arg| arg == "--setenv=WAYLAND_DISPLAY=wayland-1"));
+        assert!(plan.argv.iter().any(|arg| arg == "--setenv=DISPLAY=:1"));
+        assert!(plan
+            .argv
+            .iter()
+            .any(|arg| arg == "--setenv=GPU_DEVICE=card0"));
+        assert!(plan.argv.iter().any(|arg| arg == "--"));
+        assert!(plan.argv.iter().any(|arg| arg == "/home/user/bin/lumen"));
+        assert!(plan.argv.iter().any(|arg| arg == "--control-socket"));
+        assert!(!plan.argv.iter().any(|arg| arg.contains("SECRET")));
+        assert_eq!(
+            plan.fallback_argv,
+            vec![
+                "setsid".to_string(),
+                "nohup".to_string(),
+                "/home/user/bin/lumen".to_string(),
+                "--control-socket".to_string(),
+            ]
+        );
+        let fallback = plan_open(&OpenRequest {
+            exe: "/home/user/bin/lumen",
+            current: &current,
+            systemd: &systemd,
+            desktop: &desktop,
+            prefer_systemd: false,
+            unit: "lumen-gui-test",
+        });
+        assert!(!fallback.systemd);
+        assert_eq!(fallback.argv, fallback.fallback_argv);
+        assert!(cmdline_names_lumen(b"/usr/bin/lumen\0--control-socket\0"));
+        assert!(!cmdline_names_lumen(b"/usr/bin/lumen-other\0"));
+        assert!(!cmdline_names_lumen(b"not-lumen\0"));
     }
 }

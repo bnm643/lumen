@@ -22,6 +22,13 @@ use tokio::sync::{mpsc, Mutex};
 
 pub fn run() -> cosmic::iced::Result {
     let flags = load_flags();
+    let _instance = match crate::control::claim_instance() {
+        Ok(lock) => lock,
+        Err(()) => {
+            crate::control::request_focus();
+            std::process::exit(0);
+        }
+    };
     let settings = Settings::default().size(Size::new(flags.width, flags.height));
     cosmic::app::run::<App>(settings, flags)
 }
@@ -37,12 +44,14 @@ struct Flags {
 
 fn load_flags() -> Flags {
     let mut demo = false;
+    let mut control_socket = false;
     let mut width = 1280.0_f32;
     let mut height = 800.0_f32;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
+            "--control-socket" => control_socket = true,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -62,13 +71,16 @@ fn load_flags() -> Flags {
         }
     }
     let config_dir = config::config_dir();
-    let (config, config_error) = match config::load(&config_dir) {
+    let (mut config, config_error) = match config::load(&config_dir) {
         Ok(config) => (config, None),
         Err(err) => (
             Config::parse(config::EXAMPLE).expect("built-in example config parses"),
             Some(err),
         ),
     };
+    if control_socket {
+        config.control_socket = true;
+    }
     Flags {
         config,
         config_dir,
@@ -85,7 +97,8 @@ fn print_help() {
 Lumen — watch local AI agents
 
 Usage:
-  lumen [--demo] [--geometry WxH]
+  lumen [--demo] [--geometry WxH] [--control-socket]
+  lumen ctl --help
 
 Config:
   $XDG_CONFIG_HOME/agent-viewer/config.toml
@@ -93,6 +106,7 @@ Config:
 
 --demo    Open a sample session. Nothing is sent to a harness or a server.
 --geometry WxH   Window size in logical pixels. Example: 1440x900
+--control-socket   Open the control socket for this process.
 "
     );
 }
@@ -140,6 +154,9 @@ struct Thread {
     /// Model id the harness reported for this thread. Empty until it does.
     #[serde(default)]
     reported_model: String,
+    /// Endpoint id for this thread. Empty does not borrow the window's picker.
+    #[serde(default)]
+    endpoint: String,
     updated: u64,
     exchanges: Vec<Exchange>,
     #[serde(default)]
@@ -461,6 +478,7 @@ enum Message {
         result: Result<(), String>,
     },
     ControlClosed,
+    QuitNow,
 }
 
 fn blank_parked() -> Parked {
@@ -1232,6 +1250,7 @@ impl Application for App {
                 self.control_rx = None;
                 cosmic::task::none()
             }
+            Message::QuitNow => cosmic::iced::exit(),
             Message::Agent { id, gen, event } => {
                 let focused = id == self.thread_id;
                 let mut restart = false;
@@ -1402,6 +1421,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             harness: "Hermes".into(),
             model: "qwen".into(),
             reported_model: "qwen".into(),
+            endpoint: String::new(),
             updated: 1,
             exchanges: vec![Exchange {
                 harness: "Hermes".into(),
@@ -1431,6 +1451,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             harness: "Grok Build".into(),
             model: "inkling".into(),
             reported_model: "inkling".into(),
+            endpoint: String::new(),
             updated: 2,
             exchanges: self.exchanges.clone(),
             reasoning: self.reasoning.clone(),
@@ -1450,6 +1471,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             harness: "OpenCode".into(),
             model: "opencode/deepseek-v4.1-flash-free".into(),
             reported_model: "opencode/deepseek-v4.1-flash-free".into(),
+            endpoint: String::new(),
             updated: 0,
             exchanges: vec![Exchange {
                 harness: "OpenCode".into(),
@@ -1489,6 +1511,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             harness: "Cursor".into(),
             model: "composer".into(),
             reported_model: "composer".into(),
+            endpoint: String::new(),
             updated: 3,
             exchanges: vec![Exchange {
                 harness: "Cursor".into(),
@@ -1924,6 +1947,26 @@ The notes file is the source for this update. Read it first, then summarize the 
             return cosmic::task::none();
         }
         let launch = self.launch_for_active();
+        self.arm_harness(kind, launch, self.machine_id())
+    }
+
+    fn start_owned(&mut self) -> Result<Task<Message>, String> {
+        let (kind, launch) = self.launch_for_thread(self.thread_id)?;
+        let machine = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == self.thread_id)
+            .map(|thread| thread.machine.clone())
+            .unwrap_or_default();
+        Ok(self.arm_harness(kind, launch, machine))
+    }
+
+    fn arm_harness(
+        &mut self,
+        kind: String,
+        launch: SessionLaunch,
+        machine: String,
+    ) -> Task<Message> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         self.cmd_tx = Some(cmd_tx);
@@ -1943,7 +1986,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.empty_reply = false;
         self.started = Some(Instant::now());
         self.last_active = Instant::now();
-        self.session_machine = self.machine_id();
+        self.session_machine = machine;
         self.harness_status = if self.session_machine.is_empty() {
             "Starting".into()
         } else {
@@ -1951,6 +1994,97 @@ The notes file is the source for this update. Read it first, then summarize the 
         };
         let id = self.thread_id;
         self.pump_id(id)
+    }
+
+    /// A remote prompt on the focused thread uses that thread's model and endpoint.
+    fn send_owned(&mut self, text: String) -> Task<Message> {
+        self.usage_line.clear();
+        self.clear_banner();
+        self.permission = None;
+        self.turn_active = true;
+        self.run_failed = false;
+        self.stderr_tail.clear();
+        self.live_reply.clear();
+        self.reasoning.clear();
+        self.pending_user = Some(text.clone());
+        self.pending_origin = "remote".into();
+        self.push_log(
+            self.thread_id,
+            serde_json::json!({
+                "kind": "message",
+                "role": "user",
+                "origin": "remote",
+                "text": text,
+            }),
+        );
+        self.pending_harness = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == self.thread_id)
+            .map(|thread| thread.harness.clone())
+            .filter(|harness| !harness.is_empty())
+            .unwrap_or_else(|| "Lumen".into());
+        self.append_history(&serde_json::json!({
+            "ts": history::utc_iso(),
+            "role": "user",
+            "harness": self.pending_harness,
+            "text": text,
+        }));
+        if self.cmd_tx.is_none() {
+            self.pending_prompt = Some(text);
+            match self.start_owned() {
+                Ok(task) => task,
+                Err(error) => {
+                    self.fail_turn(&error);
+                    self.set_banner(&error);
+                    cosmic::task::none()
+                }
+            }
+        } else {
+            self.dispatch_owned(text);
+            cosmic::task::none()
+        }
+    }
+
+    fn dispatch_owned(&mut self, text: String) {
+        let Some(tx) = &self.cmd_tx else {
+            self.set_banner("The harness is not running.");
+            self.turn_active = false;
+            return;
+        };
+        let (model, endpoint) = self.thread_prompt_endpoint(self.thread_id);
+        if tx
+            .send(PromptCmd::User {
+                text,
+                model,
+                endpoint,
+                request: RequestParams::default(),
+            })
+            .is_err()
+        {
+            self.set_banner("The harness stopped before the message was sent.");
+            self.turn_active = false;
+        }
+    }
+
+    fn thread_prompt_endpoint(&self, id: u64) -> (String, EndpointConfig) {
+        let (model, endpoint_id) = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .map(|thread| (thread.model.clone(), thread.endpoint.clone()))
+            .unwrap_or_default();
+        if endpoint_id.is_empty() {
+            return (model, EndpointConfig::fallback());
+        }
+        let endpoint = self
+            .config
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == endpoint_id)
+            .cloned()
+            .unwrap_or_else(EndpointConfig::fallback);
+        (model, endpoint)
     }
 
     fn launch_for_active(&self) -> SessionLaunch {
@@ -2362,6 +2496,27 @@ The notes file is the source for this update. Read it first, then summarize the 
     }
 
     fn on_control(&mut self, job: crate::control::Job) -> Task<Message> {
+        match job.request.cmd.as_str() {
+            "quit" => {
+                let flushed = job.reply.take_flushed();
+                let value = self.control_quit();
+                job.reply.send(value);
+                return cosmic::task::future(async move {
+                    if let Some(flushed) = flushed {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(2), flushed).await;
+                    }
+                    Message::QuitNow
+                });
+            }
+            "focus" => {
+                job.reply.send(crate::control::success(
+                    serde_json::json!({ "focused": true }),
+                ));
+                return cosmic::task::batch(vec![self.focus_window(), self.pump_control()]);
+            }
+            _ => {}
+        }
         match self.control_remote_host(&job.request) {
             Err(error) => {
                 job.reply.send(crate::control::failure(error));
@@ -2426,6 +2581,12 @@ The notes file is the source for this update. Read it first, then summarize the 
     ) -> (serde_json::Value, Task<Message>) {
         match request.cmd.as_str() {
             "list" => (self.control_list(), cosmic::task::none()),
+            "list-models" => (
+                crate::control::success(serde_json::json!({
+                    "models": crate::control::list_model_rows(&self.control_catalog())
+                })),
+                cosmic::task::none(),
+            ),
             "status" => (self.control_status(request.thread), cosmic::task::none()),
             "tail" => (
                 self.control_tail(request.thread.unwrap_or(0), request.since),
@@ -2448,6 +2609,79 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
     }
 
+    fn control_catalog(&self) -> crate::control::Catalog {
+        let harnesses = self
+            .config
+            .harnesses
+            .iter()
+            .map(|harness| {
+                let native = self
+                    .native_models
+                    .get(&harness.id)
+                    .map(|models| models.iter().map(|(id, _)| id.clone()).collect())
+                    .unwrap_or_default();
+                crate::control::HarnessChoice {
+                    id: harness.id.clone(),
+                    label: harness.label.clone(),
+                    accepts_endpoints: harness.accepts_endpoints(),
+                    accepts_native: harness.accepts_native(),
+                    native,
+                }
+            })
+            .collect();
+        let endpoints = self
+            .config
+            .endpoints
+            .iter()
+            .enumerate()
+            .map(|(index, endpoint)| {
+                let mut models = self
+                    .models_by_endpoint
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(default_model) = &endpoint.default_model {
+                    if !default_model.is_empty() && !models.contains(default_model) {
+                        models.insert(0, default_model.clone());
+                    }
+                }
+                models.retain(|model| !model.is_empty());
+                crate::control::EndpointChoice {
+                    id: endpoint.id.clone(),
+                    label: endpoint.label.clone(),
+                    base_url: endpoint.base_url.clone(),
+                    models,
+                }
+            })
+            .collect();
+        crate::control::Catalog {
+            harnesses,
+            endpoints,
+        }
+    }
+
+    fn focus_window(&self) -> Task<Message> {
+        match self.core.main_window_id() {
+            Some(id) => cosmic::iced::window::gain_focus(id),
+            None => cosmic::task::none(),
+        }
+    }
+
+    fn control_quit(&mut self) -> serde_json::Value {
+        self.store_active(false);
+        let parked: Vec<u64> = self.parked.keys().copied().collect();
+        for id in parked {
+            self.stop_parked(id);
+        }
+        self.stop_harness();
+        if let Some(mut child) = self.server.take() {
+            self.server_owned = false;
+            crate::server::force_kill(&mut child);
+        }
+        self.save_threads();
+        crate::control::success(serde_json::json!({ "quitting": true }))
+    }
+
     fn control_list(&self) -> serde_json::Value {
         let threads: Vec<serde_json::Value> = self
             .threads
@@ -2461,6 +2695,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         match thread {
             None => crate::control::success(serde_json::json!({
                 "running": true,
+                "pid": std::process::id(),
                 "threads": self.threads.len(),
             })),
             Some(id) if self.threads.iter().any(|thread| thread.id == id) => {
@@ -2526,6 +2761,8 @@ The notes file is the source for this update. Read it first, then summarize the 
             "harness": thread.map(|thread| thread.harness.clone()).unwrap_or_default(),
             "machine": machine,
             "folder": thread.map(|thread| thread.folder.clone()).unwrap_or_default(),
+            "model": thread.map(|thread| thread.model.clone()).unwrap_or_default(),
+            "endpoint": thread.map(|thread| thread.endpoint.clone()).unwrap_or_default(),
             "status": status,
             "origin": origin,
         })
@@ -2536,18 +2773,22 @@ The notes file is the source for this update. Read it first, then summarize the 
         request: &crate::control::Request,
         checked: bool,
     ) -> (serde_json::Value, Task<Message>) {
-        let Some(harness) = self
-            .config
-            .harnesses
-            .iter()
-            .find(|item| item.label == request.harness || item.id == request.harness)
-            .map(|item| item.label.clone())
-        else {
+        if self.config.harnesses.is_empty() {
             return (
                 crate::control::failure("unknown harness"),
                 cosmic::task::none(),
             );
+        }
+        let resolved = match crate::control::resolve_selection(
+            &self.control_catalog(),
+            &request.harness,
+            &request.endpoint,
+            &request.model,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => return (crate::control::failure(error), cosmic::task::none()),
         };
+        let harness = resolved.harness_label;
         let machine = if request.machine == "local" {
             String::new()
         } else if let Some(machine) = self
@@ -2580,6 +2821,8 @@ The notes file is the source for this update. Read it first, then summarize the 
             machine,
             request.folder.clone(),
             request.title.clone(),
+            resolved.model,
+            resolved.endpoint_id,
         );
         if request.prompt.trim().is_empty() {
             return (
@@ -2604,6 +2847,8 @@ The notes file is the source for this update. Read it first, then summarize the 
         machine: String,
         folder: String,
         title: String,
+        model: String,
+        endpoint: String,
     ) -> u64 {
         self.clock += 1;
         let id = self.next_thread;
@@ -2614,8 +2859,9 @@ The notes file is the source for this update. Read it first, then summarize the 
             id,
             title,
             harness,
-            model: String::new(),
+            model,
             reported_model: String::new(),
+            endpoint,
             updated: self.clock,
             exchanges: Vec::new(),
             reasoning: String::new(),
@@ -2672,9 +2918,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             );
         }
         let task = if id == self.thread_id {
-            self.pending_origin = "remote".into();
-            self.input = text;
-            self.send()
+            self.send_owned(text)
         } else if self
             .parked
             .get(&id)
@@ -2768,6 +3012,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 "text": text,
             }),
         );
+        let (model, endpoint) = self.thread_prompt_endpoint(id);
         if let Some(parked) = self.parked.get_mut(&id) {
             parked.turn_active = true;
             parked.pending_user = Some(text.clone());
@@ -2778,8 +3023,8 @@ The notes file is the source for this update. Read it first, then summarize the 
             if let Some(tx) = &parked.cmd_tx {
                 let _ = tx.send(PromptCmd::User {
                     text,
-                    model: String::new(),
-                    endpoint: EndpointConfig::fallback(),
+                    model,
+                    endpoint,
                     request: RequestParams::default(),
                 });
             }
@@ -2886,7 +3131,14 @@ The notes file is the source for this update. Read it first, then summarize the 
         if !crate::session::folder_path_ok(&thread.folder) {
             return Err("folder must be an absolute path, not empty, relative, or home".into());
         }
-        let endpoint = self.selected_endpoint();
+        let endpoint = if thread.endpoint.is_empty() {
+            None
+        } else {
+            self.config
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.id == thread.endpoint)
+        };
         Ok((
             harness.kind.clone(),
             SessionLaunch {
@@ -2897,11 +3149,9 @@ The notes file is the source for this update. Read it first, then summarize the 
                 env,
                 model: thread.model.clone(),
                 endpoint_id: endpoint
-                    .as_ref()
                     .map(|endpoint| endpoint.id.clone())
                     .unwrap_or_default(),
                 base_url: endpoint
-                    .as_ref()
                     .map(|endpoint| endpoint.base_url.clone())
                     .unwrap_or_default(),
                 model_arg: harness.model_arg.clone(),
@@ -2930,9 +3180,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         let Some(text) = next else {
             return cosmic::task::none();
         };
-        self.pending_origin = "remote".into();
-        self.input = text;
-        self.send()
+        self.send_owned(text)
     }
 
     fn drain_parked_queue(&mut self, id: u64) {
@@ -4668,6 +4916,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             harness,
             model: "local".into(),
             reported_model: String::new(),
+            endpoint: String::new(),
             updated: 1,
             exchanges: Vec::new(),
             reasoning: String::new(),
@@ -4844,6 +5093,20 @@ The notes file is the source for this update. Read it first, then summarize the 
             return cosmic::task::none();
         }
         self.stop_harness();
+        let remote = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == self.thread_id)
+            .is_some_and(|thread| thread.origin == "remote");
+        if remote {
+            return match self.start_owned() {
+                Ok(task) => task,
+                Err(error) => {
+                    self.set_banner(&error);
+                    cosmic::task::none()
+                }
+            };
+        }
         self.start_harness()
     }
 
@@ -4873,6 +5136,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             harness,
             model,
             reported_model: String::new(),
+            endpoint: String::new(),
             updated: self.clock,
             exchanges: Vec::new(),
             reasoning: String::new(),
@@ -4934,7 +5198,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             if !harness.is_empty() {
                 thread.harness = harness;
             }
-            if !model.is_empty() {
+            if thread.origin != "remote" && !model.is_empty() {
                 thread.model = model;
             }
             thread.machine = machine;
@@ -5054,6 +5318,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 harness,
                 model: self.selected_model(),
                 reported_model: String::new(),
+                endpoint: String::new(),
                 updated: self.clock,
                 exchanges: Vec::new(),
                 reasoning: String::new(),
