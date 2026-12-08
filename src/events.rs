@@ -56,6 +56,11 @@ pub enum AgentEvent {
     TurnFinished {
         stop_reason: String,
     },
+    /// Token counts from a provider usage object. Counts only, never a key.
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
     /// Last lines of the harness process's stderr for this run.
     Stderr(String),
     /// Model the harness reported for the session, after selection.
@@ -80,9 +85,45 @@ pub struct SessionLaunch {
     pub base_url: String,
     /// Argv template such as `--model {model}`. Empty skips it.
     pub model_arg: Option<String>,
+    /// Empty means the harness runs on this machine. Otherwise an SSH target.
+    pub remote_host: String,
+    /// Second SSH invocation that signals the remote harness after the pipe closes.
+    pub remote_stop: Vec<String>,
 }
 
 pub const AUTH_HINT: &str = "This harness needs its own login, or a local model configured in that harness's own settings. Lumen does not collect API keys.";
+
+/// Read OpenAI or ACP usage fields. Returns nothing when the object has no counts.
+pub fn usage_counts(value: &Value) -> Option<(u64, u64)> {
+    let usage = if value.get("usage").is_some() {
+        value.get("usage")?
+    } else if value.get("prompt_tokens").is_some()
+        || value.get("input_tokens").is_some()
+        || value.get("inputTokens").is_some()
+    {
+        value
+    } else {
+        return None;
+    };
+    let input = json_u64(usage, &["prompt_tokens", "input_tokens", "inputTokens"]);
+    let output = json_u64(
+        usage,
+        &["completion_tokens", "output_tokens", "outputTokens"],
+    );
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some((input.unwrap_or(0), output.unwrap_or(0)))
+}
+
+fn json_u64(value: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        if let Some(number) = value.get(*key).and_then(Value::as_u64) {
+            return Some(number);
+        }
+    }
+    None
+}
 
 pub fn truncate(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();

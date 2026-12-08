@@ -106,6 +106,9 @@ struct Exchange {
     stderr: String,
     #[serde(default)]
     stderr_open: bool,
+    /// "12 in, 4 out" when the provider reported usage. Empty otherwise.
+    #[serde(default)]
+    usage: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -133,6 +136,9 @@ struct Thread {
     reasoning: String,
     #[serde(default)]
     tools: Vec<ToolRow>,
+    /// Machine id. Empty means this computer.
+    #[serde(default)]
+    machine: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,6 +184,11 @@ struct App {
     config_dir: std::path::PathBuf,
     demo: bool,
     endpoint_index: usize,
+    /// 0 is this computer. Later indexes are `config.machines`.
+    machine_index: usize,
+    run_error: String,
+    /// Machine id of the harness process that is currently running.
+    session_machine: String,
     model_index: usize,
     endpoint_labels: Vec<String>,
     model_labels: Vec<String>,
@@ -191,6 +202,8 @@ struct App {
     run_failed: bool,
     hold_for_server: bool,
     session_model_line: String,
+    key_line: String,
+    usage_line: String,
     live_reply: String,
     reasoning: String,
     reasoning_open: bool,
@@ -266,6 +279,7 @@ enum Message {
     Cancel,
     Model(usize),
     Harness(usize),
+    Machine(usize),
     ToggleReasoning,
     AutoStop(bool),
     StartServer,
@@ -376,6 +390,9 @@ impl Application for App {
             config_dir: flags.config_dir,
             demo: flags.demo,
             endpoint_index,
+            machine_index: 0,
+            run_error: String::new(),
+            session_machine: String::new(),
             model_index: 0,
             endpoint_labels,
             model_labels: vec![fallback_model],
@@ -393,6 +410,8 @@ impl Application for App {
             run_failed: false,
             hold_for_server: false,
             session_model_line: String::new(),
+            key_line: String::new(),
+            usage_line: String::new(),
             live_reply: String::new(),
             reasoning: String::new(),
             reasoning_open: true,
@@ -553,12 +572,32 @@ impl Application for App {
                 self.nav_model.activate_position(index as u16);
                 if previous != self.active_id() {
                     self.stop_harness();
+                    self.session_machine.clear();
                     if !self.demo {
                         self.harness_status = "Idle".into();
                     }
                 }
                 self.touch_thread_meta();
                 self.update_title()
+            }
+            Message::Machine(index) => {
+                let index = index.min(self.config.machines.len());
+                if index != self.machine_index {
+                    self.machine_index = index;
+                    if self.cmd_tx.is_some() {
+                        self.stop_harness();
+                        self.session_machine.clear();
+                        if !self.demo {
+                            self.harness_status = "Idle".into();
+                        }
+                    }
+                    self.run_error.clear();
+                    self.remote_line.clear();
+                    self.rebuild_choices();
+                    self.sync_launch_text();
+                    self.touch_thread_meta();
+                }
+                cosmic::task::none()
             }
             Message::ToggleReasoning => {
                 self.reasoning_open = !self.reasoning_open;
@@ -936,6 +975,7 @@ fn ready() -> bool {
             error: String::new(),
             stderr: String::new(),
             stderr_open: false,
+            usage: String::new(),
         });
         self.reasoning = "\
 The notes file is the source for this update. Read it first, then summarize the open item. Do not invent owners or dates."
@@ -966,7 +1006,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             id: 1,
             title: "List the open items.".into(),
             harness: "Hermes".into(),
-            model: "llama3.2".into(),
+            model: "qwen".into(),
             updated: 1,
             exchanges: vec![Exchange {
                 harness: "Hermes".into(),
@@ -975,9 +1015,11 @@ The notes file is the source for this update. Read it first, then summarize the 
                 error: String::new(),
                 stderr: String::new(),
                 stderr_open: false,
+                usage: String::new(),
             }],
             reasoning: String::new(),
             tools: Vec::new(),
+            machine: "gpu".into(),
         };
         let current = Thread {
             id: 2,
@@ -988,6 +1030,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             exchanges: self.exchanges.clone(),
             reasoning: self.reasoning.clone(),
             tools: self.tools.clone(),
+            machine: String::new(),
         };
         self.threads = vec![older, current];
         self.thread_id = 2;
@@ -1025,6 +1068,74 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.config.endpoints.get(self.endpoint_index).cloned()
     }
 
+    fn selected_machine(&self) -> Option<&config::MachineConfig> {
+        self.machine_index
+            .checked_sub(1)
+            .and_then(|index| self.config.machines.get(index))
+    }
+
+    fn machine_id(&self) -> String {
+        self.selected_machine()
+            .map(|machine| machine.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_machine(&mut self, id: &str) {
+        if id.is_empty() || id == "local" {
+            self.machine_index = 0;
+            return;
+        }
+        self.machine_index = self
+            .config
+            .machines
+            .iter()
+            .position(|item| item.id == id)
+            .map(|index| index + 1)
+            .unwrap_or(0);
+    }
+
+    fn machine_labels(&self) -> Vec<String> {
+        let mut labels = vec!["Local".into()];
+        for machine in &self.config.machines {
+            labels.push(machine.label.clone());
+        }
+        labels
+    }
+
+    fn endpoint_offered(&self, index: usize) -> bool {
+        let Some(endpoint) = self.config.endpoints.get(index) else {
+            return false;
+        };
+        match self.selected_machine() {
+            None => endpoint.machine.is_empty(),
+            Some(machine) => endpoint.machine == machine.id || endpoint.is_remote(),
+        }
+    }
+
+    fn run_caption(&self) -> String {
+        if !self.run_error.is_empty() {
+            return self.run_error.clone();
+        }
+        let Some(machine) = self.selected_machine() else {
+            return "On this machine".into();
+        };
+        if self
+            .active_harness()
+            .is_some_and(|harness| harness.kind == "plain")
+        {
+            return format!(
+                "Plain chat calls the endpoint from here. ACP runs on {}.",
+                machine.ssh
+            );
+        }
+        match self.harness_status.as_str() {
+            "Connecting" | "Starting" => format!("Connecting to {}", machine.ssh),
+            "Ready" => format!("Connected to {}", machine.ssh),
+            _ if self.turn_active => format!("Connected to {}", machine.ssh),
+            _ => format!("SSH to {}", machine.ssh),
+        }
+    }
+
     fn selected_model(&self) -> String {
         let endpoint = *self
             .choice_endpoint
@@ -1056,6 +1167,24 @@ The notes file is the source for this update. Read it first, then summarize the 
         cosmic::task::future(async move {
             let mut lists = Vec::new();
             for (index, endpoint) in endpoints.into_iter().enumerate() {
+                if endpoint.asks_for_key()
+                    && crate::config::bearer(&endpoint).ok().flatten().is_none()
+                {
+                    let model = endpoint
+                        .default_model
+                        .clone()
+                        .unwrap_or_else(|| "model".into());
+                    lists.push((index, Ok(vec![model])));
+                    continue;
+                }
+                if !endpoint.machine.is_empty() {
+                    let model = endpoint
+                        .default_model
+                        .clone()
+                        .unwrap_or_else(|| "local".into());
+                    lists.push((index, Ok(vec![model])));
+                    continue;
+                }
                 let result = crate::openai::list_models(&endpoint).await;
                 lists.push((index, result));
             }
@@ -1092,8 +1221,27 @@ The notes file is the source for this update. Read it first, then summarize the 
                 self.set_banner("Add an endpoint to the config file before using plain chat.");
                 return cosmic::task::none();
             }
-            if !self.demo && harness.kind == "acp" && harness.command.is_empty() {
-                self.set_banner("This harness has no command. Set command in the config file.");
+            if !self.demo && harness.kind == "acp" {
+                let command = match self.selected_machine() {
+                    Some(machine) => machine.command_for(&harness.id, &harness.command),
+                    None => harness.command.clone(),
+                };
+                if command.is_empty() {
+                    self.run_error = "command missing".into();
+                    self.set_banner("command missing");
+                    return cosmic::task::none();
+                }
+            }
+            if !self.demo
+                && harness.kind == "plain"
+                && self.selected_machine().is_some()
+                && self
+                    .selected_endpoint()
+                    .is_some_and(|endpoint| !endpoint.machine.is_empty())
+            {
+                self.set_banner(
+                    "Plain chat runs on this machine. Pick a tailnet endpoint, or an ACP harness, to use the other machine.",
+                );
                 return cosmic::task::none();
             }
         } else if !self.demo {
@@ -1101,6 +1249,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             return cosmic::task::none();
         }
         self.input.clear();
+        self.usage_line.clear();
         self.clear_banner();
         self.permission = None;
         self.turn_active = true;
@@ -1232,25 +1381,49 @@ The notes file is the source for this update. Read it first, then summarize the 
             cmd_rx: Some(cmd_rx),
             ev_tx: Some(ev_tx),
         }))));
-        self.harness_status = "Starting".into();
+        self.run_error.clear();
+        self.session_machine = self.machine_id();
+        self.harness_status = if self.session_machine.is_empty() {
+            "Starting".into()
+        } else {
+            "Connecting".into()
+        };
         self.pump()
     }
 
     fn launch_for_active(&self) -> SessionLaunch {
         let harness = self.active_harness();
         let endpoint = self.selected_endpoint();
+        let mut command = harness
+            .map(|harness| harness.command.clone())
+            .unwrap_or_default();
+        let mut work_dir = config::resolve_work_dir(&self.config);
+        let mut env = harness
+            .map(|harness| harness.env.clone())
+            .unwrap_or_default();
+        let mut remote_host = String::new();
+        let mut remote_stop = Vec::new();
+        if let Some(machine) = self.selected_machine() {
+            if let Some(harness) = harness {
+                command = machine.command_for(&harness.id, &command);
+            }
+            for (key, value) in &machine.env {
+                env.insert(key.clone(), value.clone());
+            }
+            remote_host = machine.ssh.clone();
+            work_dir = std::path::PathBuf::from(&machine.workdir);
+            if let Ok(stop) = launch::ssh_stop(&machine.ssh, &command) {
+                remote_stop = stop;
+            }
+        }
         SessionLaunch {
-            command: harness
-                .map(|harness| harness.command.clone())
-                .unwrap_or_default(),
-            work_dir: config::resolve_work_dir(&self.config),
+            command,
+            work_dir,
             always_approve: harness
                 .map(|harness| harness.always_approve)
                 .unwrap_or(true),
             system_prompt: harness.and_then(|harness| harness.system_prompt.clone()),
-            env: harness
-                .map(|harness| harness.env.clone())
-                .unwrap_or_default(),
+            env,
             model: self.selected_model(),
             endpoint_id: endpoint
                 .as_ref()
@@ -1261,6 +1434,8 @@ The notes file is the source for this update. Read it first, then summarize the 
                 .map(|endpoint| endpoint.base_url.clone())
                 .unwrap_or_default(),
             model_arg: harness.and_then(|harness| harness.model_arg.clone()),
+            remote_host,
+            remote_stop,
         }
     }
 
@@ -1272,6 +1447,16 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.turn_active = false;
         self.pending_prompt = None;
         self.permission = None;
+    }
+
+    fn stop_if_remote(&mut self) {
+        if self.cmd_tx.is_some() && !self.session_machine.is_empty() {
+            self.stop_harness();
+            self.session_machine.clear();
+            if !self.demo {
+                self.harness_status = "Idle".into();
+            }
+        }
     }
 
     fn pump(&self) -> Task<Message> {
@@ -1315,6 +1500,12 @@ The notes file is the source for this update. Read it first, then summarize the 
             }
             AgentEvent::Error(text) => {
                 let text = crate::redact::redact(&text);
+                let text = crate::launch::explain_ssh(&text).unwrap_or(text);
+                if !self.session_machine.is_empty()
+                    || crate::launch::classify_ssh_error(&text).is_some()
+                {
+                    self.run_error = text.clone();
+                }
                 self.set_banner(text.clone());
                 let startup = self.pending_prompt.is_some();
                 if self.pending_user.is_some() || self.turn_active {
@@ -1393,6 +1584,13 @@ The notes file is the source for this update. Read it first, then summarize the 
                 });
                 false
             }
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                self.usage_line = format!("{input_tokens} in, {output_tokens} out");
+                false
+            }
             AgentEvent::TurnFinished { stop_reason } => {
                 self.finish_turn(&stop_reason);
                 false
@@ -1467,6 +1665,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 error: String::new(),
                 stderr: String::new(),
                 stderr_open: false,
+                usage: self.usage_line.clone(),
             });
         }
         self.run_failed = false;
@@ -1498,6 +1697,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 error: message.to_string(),
                 stderr: self.stderr_tail.clone(),
                 stderr_open: self.stderr_tail.lines().count() <= 12,
+                usage: self.usage_line.clone(),
             });
         }
         if !assistant.is_empty() {
@@ -1588,7 +1788,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.note_child_exit();
         self.commit_launch_text();
         if let Some(endpoint) = self.selected_endpoint() {
-            if endpoint.is_remote() {
+            if endpoint.launches_over_ssh() {
                 return self.remote_cycle(&endpoint, false);
             }
         }
@@ -1625,7 +1825,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         };
         let remote_url = self
             .selected_endpoint()
-            .filter(|item| item.is_remote())
+            .filter(|item| item.launches_over_ssh())
             .map(|item| item.base_url);
         self.poll_inflight = true;
         let query_vram = self.server_owned || self.external_up;
@@ -1836,7 +2036,19 @@ The notes file is the source for this update. Read it first, then summarize the 
             } else {
                 thread.model.as_str()
             };
-            let caption = widget::text::caption(format!("{harness} · {model}"))
+            let place = self
+                .config
+                .machines
+                .iter()
+                .find(|machine| machine.id == thread.machine)
+                .map(|machine| machine.label.as_str())
+                .unwrap_or("");
+            let caption_text = if place.is_empty() {
+                format!("{harness} · {model}")
+            } else {
+                format!("{harness} · {model} · {place}")
+            };
+            let caption = widget::text::caption(caption_text)
                 .width(Length::Fill)
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
@@ -1876,7 +2088,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         let (width, _) = self.logical_size();
         let remote = self
             .selected_endpoint()
-            .is_some_and(|endpoint| endpoint.is_remote());
+            .is_some_and(|endpoint| endpoint.launches_over_ssh());
         let mut header = widget::Row::new()
             .spacing(space.space_xxs)
             .align_y(Alignment::Center)
@@ -1891,6 +2103,13 @@ The notes file is the source for this update. Read it first, then summarize the 
         let mut column = widget::Column::new()
             .spacing(space.space_xs)
             .width(Length::Fill)
+            .push(widget::text::caption("Run on"))
+            .push(dropdown_owned(
+                self.machine_labels(),
+                self.machine_index,
+                Message::Machine,
+            ))
+            .push(wrap_line(self.run_caption()))
             .push(header);
         if self.config.harnesses.is_empty() {
             column = column.push(widget::text::caption("Add a harness to the config file."));
@@ -1911,6 +2130,12 @@ The notes file is the source for this update. Read it first, then summarize the 
                 Message::Model,
             ))
             .push(wrap_line(self.model_status.clone()));
+        if !self.key_line.is_empty() {
+            column = column.push(wrap_line(self.key_line.clone()));
+        }
+        if !self.usage_line.is_empty() {
+            column = column.push(wrap_line(self.usage_line.clone()));
+        }
         if !self.session_model_line.is_empty() {
             column = column.push(wrap_line(self.session_model_line.clone()));
         }
@@ -2207,7 +2432,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         let Some(endpoint) = self.selected_endpoint() else {
             return "No endpoint".into();
         };
-        if endpoint.is_remote() {
+        if endpoint.launches_over_ssh() {
             if endpoint.remote_command.is_empty() {
                 return "Set remote_command for this endpoint.".into();
             }
@@ -2218,7 +2443,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                 launch::command_preview(&argv)
             );
         }
-        if endpoint.id != self.config.server.endpoint {
+        if endpoint.is_remote() || endpoint.id != self.config.server.endpoint {
             return "Launch settings apply to the configured local server.".into();
         }
         let argv = launch::build_command(&self.config.server.command, &endpoint.launch);
@@ -2277,6 +2502,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             exchanges: Vec::new(),
             reasoning: String::new(),
             tools: Vec::new(),
+            machine: String::new(),
         }];
         self.thread_id = 1;
         self.next_thread = 2;
@@ -2293,12 +2519,12 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.tools = thread.tools;
         self.reasoning_open = !self.reasoning.is_empty();
         self.live_reply.clear();
-        self.apply_thread_choice(&thread.harness, &thread.model);
+        self.apply_thread_choice(&thread.harness, &thread.model, &thread.machine);
     }
 
     /// The picker follows the thread, so leaving it does not copy another
     /// thread's harness and model onto this row.
-    fn apply_thread_choice(&mut self, harness: &str, model: &str) {
+    fn apply_thread_choice(&mut self, harness: &str, model: &str, machine: &str) {
         let previous = self.active_id();
         if let Some(index) = self
             .config
@@ -2308,12 +2534,25 @@ The notes file is the source for this update. Read it first, then summarize the 
         {
             self.nav_model.activate_position(index as u16);
         }
-        if previous != self.active_id() {
+        let next_machine = if machine == "local" { "" } else { machine };
+        let machine_changed = self.machine_id() != next_machine;
+        if self.cmd_tx.is_some()
+            && (previous != self.active_id()
+                || machine_changed
+                || (!self.session_machine.is_empty() && self.session_machine != next_machine))
+        {
             self.stop_harness();
+            self.session_machine.clear();
             if !self.demo {
                 self.harness_status = "Idle".into();
             }
         }
+        self.set_machine(next_machine);
+        if machine_changed {
+            self.run_error.clear();
+            self.remote_line.clear();
+        }
+        self.rebuild_choices();
         if let Some(index) = self
             .model_labels
             .iter()
@@ -2330,6 +2569,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             }
             self.note_model_status();
         }
+        self.sync_launch_text();
     }
 
     fn new_thread(&mut self) {
@@ -2337,6 +2577,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             self.set_banner("Stop the current turn before starting another thread.");
             return;
         }
+        self.stop_if_remote();
         self.store_active(false);
         self.clock += 1;
         let id = self.next_thread;
@@ -2346,6 +2587,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             .map(|item| item.label.clone())
             .unwrap_or_default();
         let model = self.selected_model();
+        let machine = self.machine_id();
         self.threads.push(Thread {
             id,
             title: "New thread".into(),
@@ -2355,6 +2597,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             exchanges: Vec::new(),
             reasoning: String::new(),
             tools: Vec::new(),
+            machine,
         });
         self.exchanges.clear();
         self.reasoning.clear();
@@ -2372,6 +2615,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             self.set_banner("Stop the current turn before switching threads.");
             return;
         }
+        self.stop_if_remote();
         self.store_active(false);
         self.open_thread_into_view(id);
         self.save_threads();
@@ -2387,6 +2631,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             .map(|item| item.label.clone())
             .unwrap_or_default();
         let model = self.selected_model();
+        let machine = self.machine_id();
         let title = thread_title(&self.exchanges);
         let exchanges = self.exchanges.clone();
         let reasoning = self.reasoning.clone();
@@ -2402,6 +2647,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             if !model.is_empty() {
                 thread.model = model;
             }
+            thread.machine = machine;
             thread.title = title;
             thread.exchanges = exchanges;
             thread.reasoning = reasoning;
@@ -2458,6 +2704,9 @@ The notes file is the source for this update. Read it first, then summarize the 
         self.choice_model.clear();
         let mut matched = false;
         for (endpoint_index, models) in self.models_by_endpoint.iter().enumerate() {
+            if !self.endpoint_offered(endpoint_index) {
+                continue;
+            }
             let label = self
                 .endpoint_labels
                 .get(endpoint_index)
@@ -2494,6 +2743,11 @@ The notes file is the source for this update. Read it first, then summarize the 
         if let Some(label) = self.model_labels.get(self.model_index) {
             self.model_status = label.clone();
         }
+        self.key_line = self
+            .selected_endpoint()
+            .and_then(|endpoint| config::key_line(&endpoint))
+            .unwrap_or_default()
+            .to_string();
     }
 
     fn apply_model_lists(
@@ -2511,7 +2765,7 @@ The notes file is the source for this update. Read it first, then summarize the 
                         .config
                         .endpoints
                         .get(index)
-                        .is_some_and(|endpoint| endpoint.is_remote());
+                        .is_some_and(|endpoint| endpoint.launches_over_ssh());
                     let err = if remote {
                         REMOTE_UNREACHABLE.to_string()
                     } else {
@@ -2563,7 +2817,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         let Some(endpoint) = self.selected_endpoint() else {
             return Vec::new();
         };
-        if endpoint.is_remote() {
+        if endpoint.launches_over_ssh() {
             return endpoint.remote_command;
         }
         if endpoint.id == self.config.server.endpoint {
@@ -2709,7 +2963,7 @@ The notes file is the source for this update. Read it first, then summarize the 
             self.set_banner("Add an endpoint to the config file.");
             return cosmic::task::none();
         };
-        if endpoint.is_remote() {
+        if endpoint.launches_over_ssh() {
             return self.remote_cycle(&endpoint, true);
         }
         if endpoint.id != self.config.server.endpoint {
@@ -2752,7 +3006,7 @@ The notes file is the source for this update. Read it first, then summarize the 
 
     fn stop_selected(&mut self) -> Task<Message> {
         if let Some(endpoint) = self.selected_endpoint() {
-            if endpoint.is_remote() {
+            if endpoint.launches_over_ssh() {
                 return self.remote_stop(&endpoint);
             }
         }
@@ -2833,6 +3087,9 @@ The notes file is the source for this update. Read it first, then summarize the 
             children.push(user_bubble(&exchange.harness, &exchange.user));
             if !exchange.assistant.is_empty() {
                 children.push(markdown_view(&exchange.assistant));
+            }
+            if !exchange.usage.is_empty() {
+                children.push(wrap_line(exchange.usage.clone()));
             }
             if !exchange.error.is_empty() || !exchange.stderr.is_empty() {
                 children.push(error_block(
@@ -3444,6 +3701,7 @@ mod tests {
             error: String::new(),
             stderr: String::new(),
             stderr_open: false,
+            usage: String::new(),
         }];
         assert_eq!(
             thread_title(&exchanges),
@@ -3458,6 +3716,7 @@ mod tests {
             error: String::new(),
             stderr: String::new(),
             stderr_open: false,
+            usage: String::new(),
         }];
         assert!(thread_title(&exchanges).ends_with('…'));
         assert!(thread_title(&exchanges).chars().count() < 80);

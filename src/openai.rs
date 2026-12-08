@@ -118,6 +118,14 @@ pub fn completion_body(model: &str, messages: &[ChatMessage], params: &RequestPa
     body
 }
 
+/// Cloud endpoints are asked for the usage object that already rides on the
+/// stream. Local servers keep the body they already accept.
+pub fn attach_stream_usage(body: &mut Value, base_url: &str) {
+    if base_url.starts_with("https://") {
+        body["stream_options"] = json!({"include_usage": true});
+    }
+}
+
 pub async fn stream_chat(
     endpoint: &EndpointConfig,
     model: &str,
@@ -127,8 +135,9 @@ pub async fn stream_chat(
 ) -> Result<ChatTurn, String> {
     let token = bearer(endpoint)?;
     let url = join_url(&endpoint.base_url, "chat/completions");
-    let payload = serde_json::to_vec(&completion_body(model, messages, params))
-        .map_err(|err| err.to_string())?;
+    let mut body = completion_body(model, messages, params);
+    attach_stream_usage(&mut body, &endpoint.base_url);
+    let payload = serde_json::to_vec(&body).map_err(|err| err.to_string())?;
 
     let mut parser = SseParser::default();
     let mut raw = Vec::new();
@@ -214,6 +223,12 @@ impl SseParser {
                 .and_then(Value::as_str)
                 .unwrap_or("the endpoint returned an error");
             return Err(redact(message));
+        }
+        if let Some((input_tokens, output_tokens)) = crate::events::usage_counts(&value) {
+            on_event(AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            });
         }
         let Some(choice) = value
             .get("choices")
@@ -380,6 +395,25 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn https_requests_ask_for_usage_and_counts_parse() {
+        let mut body =
+            super::completion_body("grok-4", &[], &crate::launch::RequestParams::default());
+        super::attach_stream_usage(&mut body, "http://127.0.0.1:8080/v1");
+        assert!(body.get("stream_options").is_none());
+        super::attach_stream_usage(&mut body, "https://api.x.ai/v1");
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        let counts = crate::events::usage_counts(&json!({
+            "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+        }));
+        assert_eq!(counts, Some((12, 4)));
+        let acp = crate::events::usage_counts(&json!({
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 3, "outputTokens": 1}
+        }));
+        assert_eq!(acp, Some((3, 1)));
+    }
 
     #[tokio::test]
     async fn fake_endpoint_streams_reasoning_and_a_tool_call() {

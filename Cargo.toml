@@ -13,12 +13,16 @@ default = ["gui"]
 gui = ["dep:libcosmic"]
 
 [dependencies]
+keyring = "4.2.0"
 libc = "0.2"
 pulldown-cmark = "0.13"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 toml = "0.8"
+webpki-roots = "1.0.12"
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic"

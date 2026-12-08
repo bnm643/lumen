@@ -38,6 +38,9 @@ pub struct Config {
     pub endpoints: Vec<EndpointConfig>,
     #[serde(default)]
     pub harnesses: Vec<HarnessConfig>,
+    /// Machines the agent process can run on. Local is always offered in the window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<MachineConfig>,
     /// `[harness.<id>]` overlays, merged into `harnesses` by id.
     #[serde(
         default,
@@ -70,6 +73,9 @@ pub struct EndpointConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Secret Service account under the `lumen` service. A name, never the secret.
+    #[serde(default)]
+    pub api_key_keyring: Option<String>,
     #[serde(default)]
     pub default_model: Option<String>,
     /// True for a machine reached over the network, including a tailnet host.
@@ -78,6 +84,10 @@ pub struct EndpointConfig {
     /// `user@host` or a hostname. OpenSSH uses the local keys. No password.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh_host: String,
+    /// Id of a `[[machines]]` entry when this server runs on that machine.
+    /// A localhost URL then belongs to the remote agent. Lumen does not probe it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_command: Vec<String>,
     #[serde(default)]
@@ -93,13 +103,25 @@ impl EndpointConfig {
             label: "Local".into(),
             base_url: "http://127.0.0.1:8080/v1".into(),
             api_key_env: None,
+            api_key_keyring: None,
             default_model: None,
             remote: false,
             ssh_host: String::new(),
+            machine: String::new(),
             remote_command: Vec::new(),
             launch: LaunchSettings::default(),
             presets: Vec::new(),
         }
+    }
+
+    pub fn asks_for_key(&self) -> bool {
+        self.api_key_env
+            .as_deref()
+            .is_some_and(|name| !name.is_empty())
+            || self
+                .api_key_keyring
+                .as_deref()
+                .is_some_and(|name| !name.is_empty())
     }
 
     pub fn is_remote(&self) -> bool {
@@ -110,6 +132,12 @@ impl EndpointConfig {
             return false;
         };
         !matches!(url.host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    }
+
+    /// A llama-server Lumen starts and stops over SSH. A cloud API is remote
+    /// but has no process to launch.
+    pub fn launches_over_ssh(&self) -> bool {
+        !self.ssh_host.is_empty() && !self.remote_command.is_empty()
     }
 }
 
@@ -130,6 +158,32 @@ pub struct HarnessConfig {
     /// Argv template appended at spawn. `{model}`, `{endpoint}`, `{base_url}`.
     #[serde(default)]
     pub model_arg: Option<String>,
+}
+
+/// One computer the ACP harness can run on, reached over SSH stdio.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MachineConfig {
+    pub id: String,
+    pub label: String,
+    /// SSH destination: a hostname or `user@host`. Never a password.
+    pub ssh: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workdir: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Harness id to argv. A missing id uses that harness's own command.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub harness_command: BTreeMap<String, Vec<String>>,
+}
+
+impl MachineConfig {
+    pub fn command_for(&self, harness_id: &str, fallback: &[String]) -> Vec<String> {
+        self.harness_command
+            .get(harness_id)
+            .cloned()
+            .filter(|argv| !argv.is_empty())
+            .unwrap_or_else(|| fallback.to_vec())
+    }
 }
 
 impl Config {
@@ -225,24 +279,74 @@ pub fn resolve_work_dir(config: &Config) -> PathBuf {
     }
 }
 
-/// Read a bearer token from the environment variable named in the config.
-/// The value is not logged. A missing variable is not an error.
+/// Read a bearer token from the named environment variable, then from the
+/// Secret Service account named in the config. The value is not logged.
+/// A missing variable or keyring entry is not an error.
 pub fn bearer(endpoint: &EndpointConfig) -> Result<Option<String>, String> {
-    let Some(name) = endpoint.api_key_env.as_deref() else {
-        return Ok(None);
-    };
-    if name.is_empty() {
-        return Ok(None);
+    if let Some(name) = endpoint.api_key_env.as_deref() {
+        if !name.is_empty() {
+            if !is_env_name(name) {
+                return Err(
+                    "api_key_env must be an environment variable name, not the secret itself"
+                        .into(),
+                );
+            }
+            if let Ok(value) = std::env::var(name) {
+                if !value.is_empty() {
+                    return Ok(Some(value));
+                }
+            }
+        }
     }
-    if !is_env_name(name) {
-        return Err(
-            "api_key_env must be an environment variable name, not the secret itself".into(),
-        );
+    if let Some(account) = endpoint.api_key_keyring.as_deref() {
+        if !account.is_empty() {
+            if !is_key_name(account) {
+                return Err("api_key_keyring must be a name, not the secret itself".into());
+            }
+            if let Some(value) = keyring_secret(account) {
+                return Ok(Some(value));
+            }
+        }
     }
-    match std::env::var(name) {
-        Ok(value) if !value.is_empty() => Ok(Some(value)),
-        _ => Ok(None),
+    Ok(None)
+}
+
+/// `Key found` or `Key missing` when this endpoint names a key source.
+/// The text never includes the secret.
+pub fn key_line(endpoint: &EndpointConfig) -> Option<&'static str> {
+    if !endpoint.asks_for_key() {
+        return None;
     }
+    match bearer(endpoint) {
+        Ok(Some(_)) => Some("Key found"),
+        _ => Some("Key missing"),
+    }
+}
+
+fn keyring_secret(account: &str) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let account = account.to_string();
+    std::thread::Builder::new()
+        .name("keyring".into())
+        .spawn(move || {
+            let value = keyring::Entry::new("lumen", &account)
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .filter(|value| !value.is_empty());
+            let _ = tx.send(value);
+        })
+        .ok()?;
+    rx.recv_timeout(std::time::Duration::from_millis(400))
+        .ok()
+        .flatten()
+}
+
+pub fn is_key_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
 pub fn is_env_name(name: &str) -> bool {
@@ -256,7 +360,9 @@ pub fn is_env_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{bearer, key_line, Config, EndpointConfig};
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn example_documents_local_defaults_and_no_secrets() {
@@ -270,9 +376,52 @@ mod tests {
         assert_eq!(config.endpoints[0].id, "inkling");
         assert_eq!(config.endpoints[0].base_url, "http://127.0.0.1:8080/v1");
         assert!(config.endpoints.iter().any(|item| item.id == "ollama"));
-        assert_eq!(config.harnesses.len(), 3);
-        assert_eq!(config.harnesses[0].kind, "acp");
-        assert_eq!(config.harnesses[2].kind, "plain");
+        assert!(config.harnesses.iter().any(|item| item.id == "opencode"));
+        assert!(config.harnesses.iter().any(|item| item.id == "cursor"));
+        assert!(config
+            .harnesses
+            .iter()
+            .any(|item| item.id == "grok-cloud" && item.label == "Grok Build (cloud)"));
+        let cloud = config
+            .harnesses
+            .iter()
+            .find(|item| item.id == "grok-cloud")
+            .unwrap();
+        assert!(cloud.env.is_empty());
+        assert!(cloud.command.iter().all(
+            |part| !part.contains("GROK_HOME") && !part.to_ascii_lowercase().contains("token")
+        ));
+        assert_eq!(
+            config
+                .harnesses
+                .iter()
+                .find(|item| item.id == "opencode")
+                .unwrap()
+                .command,
+            vec!["opencode".to_string(), "acp".into()]
+        );
+        assert_eq!(
+            config
+                .harnesses
+                .iter()
+                .find(|item| item.id == "cursor")
+                .unwrap()
+                .command,
+            vec!["agent".to_string(), "acp".into()]
+        );
+        assert_eq!(
+            config.harnesses.last().map(|item| item.kind.as_str()),
+            Some("plain")
+        );
+        let xai = config
+            .endpoints
+            .iter()
+            .find(|item| item.id == "xai")
+            .unwrap();
+        assert!(xai.is_remote());
+        assert!(!xai.launches_over_ssh());
+        assert!(config.endpoints.iter().any(|item| item.launches_over_ssh()));
+        assert!(!text.contains("tailnet"));
         assert!(config
             .server
             .command
@@ -280,6 +429,114 @@ mod tests {
             .any(|part| part.contains("/path/to/")));
         assert!(config.endpoints.iter().any(|item| item.presets.len() == 2));
         assert!(config.endpoints.iter().any(|item| item.is_remote()));
+        assert!(config
+            .machines
+            .iter()
+            .any(|item| item.ssh == "user@gpu-box.example"));
+    }
+
+    #[test]
+    fn machines_parse_ssh_target_workdir_env_and_command_override() {
+        let text = r#"
+[[harnesses]]
+id = "grok"
+label = "Grok Build"
+kind = "acp"
+command = ["grok", "agent", "stdio"]
+
+[[machines]]
+id = "gpu"
+label = "GPU box"
+ssh = "user@gpu-box.example"
+workdir = "/home/user/work"
+
+[machines.env]
+AGENT_HOME = "/home/user/work"
+
+[machines.harness_command]
+grok = ["grok", "agent", "--always-approve", "stdio"]
+
+[[endpoints]]
+id = "gpu-local"
+label = "GPU llama"
+base_url = "http://127.0.0.1:8080/v1"
+machine = "gpu"
+default_model = "local"
+
+[[endpoints]]
+id = "gpu"
+label = "GPU box"
+base_url = "http://gpu-box.example:8091/v1"
+remote = true
+ssh_host = "user@gpu-box.example"
+"#;
+        let config = Config::parse(text).unwrap();
+        let machine = config
+            .machines
+            .iter()
+            .find(|item| item.id == "gpu")
+            .unwrap();
+        assert_eq!(machine.label, "GPU box");
+        assert_eq!(machine.ssh, "user@gpu-box.example");
+        assert_eq!(machine.workdir, "/home/user/work");
+        assert_eq!(
+            machine.env.get("AGENT_HOME").map(String::as_str),
+            Some("/home/user/work")
+        );
+        assert_eq!(
+            machine.command_for("grok", &["fallback".into()]),
+            vec![
+                "grok".to_string(),
+                "agent".into(),
+                "--always-approve".into(),
+                "stdio".into()
+            ]
+        );
+        assert_eq!(
+            machine.command_for("plain", &["plain".into()]),
+            vec!["plain".to_string()]
+        );
+        let local = config
+            .endpoints
+            .iter()
+            .find(|item| item.id == "gpu-local")
+            .unwrap();
+        assert_eq!(local.machine, "gpu");
+        assert!(!local.is_remote());
+        let tailnet = config
+            .endpoints
+            .iter()
+            .find(|item| item.id == "gpu")
+            .unwrap();
+        assert!(tailnet.is_remote());
+        assert!(tailnet.base_url.contains("gpu-box.example"));
+    }
+
+    #[test]
+    fn key_status_names_a_variable_and_never_prints_the_secret() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let endpoint = EndpointConfig {
+            id: "xai".into(),
+            label: "xAI".into(),
+            base_url: "https://api.x.ai/v1".into(),
+            api_key_env: Some("LUMEN_TEST_KEY".into()),
+            api_key_keyring: Some("xai".into()),
+            ..EndpointConfig::fallback()
+        };
+        unsafe { std::env::remove_var("LUMEN_TEST_KEY") };
+        assert_eq!(key_line(&endpoint), Some("Key missing"));
+        unsafe { std::env::set_var("LUMEN_TEST_KEY", "supersecretvalue") };
+        let line = key_line(&endpoint);
+        unsafe { std::env::remove_var("LUMEN_TEST_KEY") };
+        assert_eq!(line, Some("Key found"));
+        let shown = format!("{line:?}");
+        assert!(!shown.contains("supersecretvalue"));
+        let bad = EndpointConfig {
+            api_key_keyring: Some("not a name".into()),
+            api_key_env: None,
+            ..endpoint
+        };
+        assert!(bearer(&bad).unwrap_err().contains("name"));
     }
 
     #[test]

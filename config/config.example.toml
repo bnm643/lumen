@@ -81,17 +81,56 @@ base_url = "http://127.0.0.1:11434/v1"
 # A server on another machine. Health is GET /health. Start and Stop use
 # OpenSSH with the keys already on this machine (BatchMode, no password).
 [[endpoints]]
-id = "media"
-label = "Media box"
-base_url = "http://media-box.tailnet:8091/v1"
+id = "gpu"
+label = "GPU box"
+base_url = "http://gpu-box.example:8091/v1"
 remote = true
-ssh_host = "media-box"
+ssh_host = "user@gpu-box.example"
 remote_command = [
   "llama-server",
   "--host", "127.0.0.1",
   "--port", "8091",
   "-m", "/path/to/model.gguf",
 ]
+
+# This machine's own llama-server. The agent on gpu-box reaches it at
+# localhost. Lumen does not probe that address from here.
+[[endpoints]]
+id = "gpu-local"
+label = "GPU llama"
+base_url = "http://127.0.0.1:8080/v1"
+machine = "gpu"
+default_model = "local"
+
+# A cloud OpenAI-compatible API. The key is read from XAI_API_KEY, or from
+# the Secret Service account `xai` in the `lumen` service, and is never
+# written here. Store one with:
+#   secret-tool store --label "Lumen xAI" service lumen user xai
+# Any other HTTPS API uses the same two fields with its own names.
+[[endpoints]]
+id = "xai"
+label = "xAI"
+base_url = "https://api.x.ai/v1"
+default_model = "grok-4"
+api_key_env = "XAI_API_KEY"
+api_key_keyring = "xai"
+
+# Machines the agent process can run on. Local is always available and is
+# the default. A remote choice launches the ACP harness over ssh stdio.
+# Paths differ per machine, so harness_command can replace the local argv.
+
+[[machines]]
+id = "gpu"
+label = "GPU box"
+ssh = "user@gpu-box.example"
+workdir = "/home/user/work"
+
+[machines.env]
+AGENT_HOME = "/home/user/work"
+
+[machines.harness_command]
+grok = ["grok", "agent", "--always-approve", "stdio"]
+hermes = ["hermes", "acp"]
 
 # Harnesses
 #
@@ -106,16 +145,44 @@ id = "grok"
 label = "Grok Build"
 kind = "acp"
 always_approve = true
-# Grok Build speaks ACP on stdio. Point local models at it from Grok's own
-# config, not from this file. To pin one of those model keys:
-# command = ["grok", "agent", "--always-approve", "--model", "local", "stdio"]
-command = ["grok", "agent", "--always-approve", "stdio"]
-# Environment for this process only. The table name is the harness id.
+# Local models. Point them at a server from Grok's own config, not from this
+# file. A separate GROK_HOME keeps that config away from the cloud sign-in:
 # [harness.grok.env]
-# GROK_HOME = "/path/to/grok-home"
+# GROK_HOME = "/home/user/grok-local"
+command = ["grok", "agent", "--always-approve", "stdio"]
 # Optional argv inserted when the process starts. A trailing "stdio" stays last.
 # Placeholders: {model} {endpoint} {base_url}
 # model_arg = "--model {model}"
+
+# The same grok binary, using the sign-in from `grok login` and the default
+# GROK_HOME. Lumen does not set GROK_HOME here and does not read the CLI's
+# stored tokens.
+[[harnesses]]
+id = "grok-cloud"
+label = "Grok Build (cloud)"
+kind = "acp"
+always_approve = true
+command = ["grok", "agent", "--always-approve", "stdio"]
+
+# OpenCode's built-in ACP server. Install in the user account, then sign in
+# with `opencode auth login`. Provider keys stay in OpenCode's own config.
+[[harnesses]]
+id = "opencode"
+label = "OpenCode"
+kind = "acp"
+always_approve = true
+command = ["opencode", "acp"]
+
+# Cursor CLI speaks ACP. Current installs use `agent acp`. An older install
+# may still name the binary cursor-agent:
+# command = ["cursor-agent", "acp"]
+# Sign in with `agent login`. Do not put an API key on this command.
+[[harnesses]]
+id = "cursor"
+label = "Cursor"
+kind = "acp"
+always_approve = true
+command = ["agent", "acp"]
 
 [[harnesses]]
 id = "hermes"

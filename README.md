@@ -1,9 +1,5 @@
 # Lumen
 
-![Lumen running Inkling through Grok Build](docs/screenshot.png)
-
-*Lumen's three-column layout: threads on the left, the chat in the middle, and harness, model, and settings on the right.*
-
 Lumen is a small COSMIC desktop app for running and watching **local** AI
 agents on one computer. It uses [libcosmic](https://github.com/pop-os/libcosmic),
 so it follows the system theme the same way COSMIC Settings does.
@@ -108,6 +104,14 @@ id = "ollama"
 label = "Ollama"
 base_url = "http://127.0.0.1:11434/v1"
 
+[[endpoints]]
+id = "xai"
+label = "xAI"
+base_url = "https://api.x.ai/v1"
+default_model = "grok-4"
+api_key_env = "XAI_API_KEY"
+api_key_keyring = "xai"
+
 [[harnesses]]
 id = "grok"
 label = "Grok Build"
@@ -116,25 +120,49 @@ always_approve = true
 command = ["grok", "agent", "--always-approve", "stdio"]
 
 [[harnesses]]
-id = "hermes"
-label = "Hermes"
+id = "grok-cloud"
+label = "Grok Build (cloud)"
 kind = "acp"
 always_approve = true
-command = ["hermes", "acp"]
+command = ["grok", "agent", "--always-approve", "stdio"]
+
+[[harnesses]]
+id = "opencode"
+label = "OpenCode"
+kind = "acp"
+command = ["opencode", "acp"]
+
+[[harnesses]]
+id = "cursor"
+label = "Cursor"
+kind = "acp"
+command = ["agent", "acp"]
 
 [[harnesses]]
 id = "plain"
 label = "Plain chat"
 kind = "plain"
+
+[[machines]]
+id = "gpu"
+label = "GPU box"
+ssh = "user@gpu-box.example"
+workdir = "/home/user/work"
 ```
 
 `command` values are argv arrays. Lumen does not run them through a shell.
 
-`api_key_env` is the **name** of an environment variable. Lumen reads the
-value when it calls that endpoint and sends it as a bearer token. The value
-is not written to the config file, the session history, or status text.
-Do not put the secret itself in `config.toml`. A dock-launched app only sees
-the environment of the desktop session.
+`api_key_env` is the **name** of an environment variable. `api_key_keyring`
+is a Secret Service account name under the service `lumen`. Lumen tries the
+environment first, then the keyring. The value is sent as a bearer token and
+is not written to the config file, the session history, or status text. The
+window says `Key found` or `Key missing` and never shows the secret. Do not
+put the secret itself in `config.toml`. A dock-launched app only sees the
+environment of the desktop session.
+
+```sh
+secret-tool store --label "Lumen xAI" service lumen user xai
+```
 
 The checkbox **Stop the local server when a run finishes** is on by default.
 A later click is remembered in `~/.config/agent-viewer/state.toml`. Stop only
@@ -163,6 +191,32 @@ a `[[harnesses]]` table.
 New kinds are Rust drivers registered in `src/harness/mod.rs`. A config file
 can name one of those kinds and set its command. Lumen does not load plugins
 from disk. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Run on
+
+**Run on** sits above the harness list. **Local** is the default: the ACP
+process starts on this machine. Each `[[machines]]` entry adds a choice, and
+the thread remembers it.
+
+A remote machine launches the harness as ssh stdio. ACP JSON-RPC uses that
+pipe unchanged:
+
+```sh
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 user@gpu-box.example -- grok agent --always-approve stdio
+```
+
+`ssh` is a hostname or `user@host`. `workdir` and `env` apply on that machine.
+`[machines.harness_command]` replaces one harness command when the path there
+differs. The line under the picker shows connecting, connected, or a failure:
+auth refused, host unreachable, or command missing. Stop, and leaving the
+thread, end the ssh session and signal the remote program
+(`pkill -TERM -x` of its name).
+
+The model list for that machine is its own endpoints (`machine = "gpu"`,
+for example a localhost server on the box) plus other remote endpoints such
+as `gpu-box.example`. Lumen does not probe the other machine's localhost.
+Plain chat still runs here and can call a remote endpoint. It cannot call
+the other machine's localhost.
 
 ### Grok Build
 
@@ -212,6 +266,53 @@ If the harness returns an authentication error, Lumen says that the harness
 needs its own login, or a local model in the harness's own settings. There
 is no key field and nothing is collected.
 
+### Grok Build (cloud)
+
+**Grok Build (cloud)** is a second entry for the same `grok` binary. It does
+not set `GROK_HOME`, so the CLI uses the sign-in from `grok login` and its
+default home. Lumen does not read or copy the tokens that command stores.
+The **Grok Build** entry is the one to point at a local model, with its own
+`GROK_HOME` when you want that config kept separate.
+
+### OpenCode
+
+[OpenCode](https://opencode.ai/docs/cli/acp/) serves ACP as `opencode acp`.
+Install it into the user account, not as a system package:
+
+```sh
+curl -fsSL https://opencode.ai/v2/install | bash
+```
+
+or, with a user-level npm prefix:
+
+```sh
+npm install -g @opencode/cli
+```
+
+Sign in from a terminal with `opencode auth login` before the first turn.
+OpenCode uses the providers in its own config, including a local
+OpenAI-compatible server and cloud providers. A custom endpoint names the
+environment variable that holds the key; it does not store the key in
+Lumen's config. See the [providers](https://opencode.ai/docs/providers/) page.
+Lumen does not collect that login.
+
+### Cursor
+
+The Cursor CLI speaks ACP. Current installs start it with `agent acp`.
+The installer also keeps `cursor-agent` as a legacy name for the same
+binary, so `cursor-agent acp` works too. Sign in with `agent login` first.
+Lumen does not pass an API key and does not read the CLI's stored
+credentials. The protocol is documented at
+[cursor.com/docs/cli/acp](https://cursor.com/docs/cli/acp).
+
+### Grok Bot
+
+Grok Bot, the desktop app's bots, is not a harness. Its docs describe MCP as
+a way for a bot to call tools, and a webhook as a way to start a routine.
+A successful webhook response means the routine was accepted, not that a
+chat reply came back. There is no documented chat API, CLI, or ACP agent for
+talking to one of those bots from Lumen.
+
 ### Hermes
 
 Hermes Agent documents an ACP server. These entry points are the ones its
@@ -242,8 +343,10 @@ is no harness behind this mode.
 
 The model dropdown lists every endpoint, grouped as `Label / model`. Choosing
 a model selects that endpoint. Lumen calls `GET /v1/models` on each base URL.
-Add Ollama, or another OpenAI-compatible server, as another `[[endpoints]]`
-entry. Only `http://` URLs are used, and redirects are not followed.
+Add Ollama, a cloud API such as `https://api.x.ai/v1`, or another
+OpenAI-compatible server, as another `[[endpoints]]` entry. `http://` and
+`https://` URLs are used, and redirects are not followed. When the stream
+includes usage, the turn shows the input and output counts.
 
 A remote endpoint sets `remote = true`, `ssh_host`, and `remote_command`.
 Health is `GET /health` on that host, and the picker shows the round-trip in
@@ -251,7 +354,7 @@ milliseconds. If the host cannot be reached, the line is `remote unreachable`.
 **Start remote** and **Stop remote** use OpenSSH with the keys already on
 this machine (`BatchMode=yes`, no password). Stop signals only the remote
 program name (`pkill -TERM -x`), not a shell. The example uses
-`media-box.tailnet`.
+`user@gpu-box.example`.
 
 The same column has **Model settings**. The next-message group (reasoning
 effort, show or hide reasoning, temperature, top p, top k, min p, max output
@@ -284,9 +387,9 @@ Three columns:
 - **Conversation** (center) — the transcript, the reasoning panel, the tool
   log, and the message box. Replies are rendered as Markdown. Fenced code
   uses a monospace font.
-- **Harness** (right) — the harness first (every entry in the config), then
-  the model grouped by endpoint, then server start/stop, VRAM, tokens/sec,
-  and model settings.
+- **Harness** (right) — **Run on** (this machine or a configured machine),
+  then the harness, then the model grouped by endpoint, then server
+  start/stop, VRAM, tokens/sec, and model settings.
 
 The default window is 1280×800 logical pixels, which fits a 1440p display at
 100% scale and shows all three columns. Resize freely; the layout uses the

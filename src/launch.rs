@@ -605,6 +605,124 @@ pub fn ssh_start(host: &str, remote: &[String]) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+/// Stdio argv. `-T` keeps the session on the pipe so ACP JSON-RPC is unchanged.
+/// No `-f`: the local ssh process is the harness child. No password is included.
+pub fn ssh_stdio(
+    host: &str,
+    remote: &[String],
+    workdir: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    if !ssh_host_ok(host) {
+        return Err("ssh host must be a hostname, not a password".into());
+    }
+    if remote.is_empty() || remote.iter().any(|part| part.is_empty()) {
+        return Err("command missing".into());
+    }
+    for (key, value) in env {
+        if !crate::config::is_env_name(key) {
+            return Err(format!("environment name {key} is not valid"));
+        }
+        if value.chars().any(|ch| ch == '\n' || ch == '\0') {
+            return Err(format!("environment value for {key} is not valid"));
+        }
+    }
+    let workdir = workdir.trim();
+    if workdir.chars().any(|ch| ch.is_control()) {
+        return Err("workdir is not valid".into());
+    }
+    let mut wrapped = Vec::new();
+    if !workdir.is_empty() || !env.is_empty() {
+        wrapped.push("env".into());
+        if !workdir.is_empty() {
+            wrapped.push("-C".into());
+            wrapped.push(workdir.to_string());
+        }
+        for (key, value) in env {
+            wrapped.push(format!("{key}={value}"));
+        }
+        wrapped.push("--".into());
+    }
+    wrapped.extend(remote.iter().cloned());
+    let mut argv = vec![
+        "ssh".into(),
+        "-T".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        host.trim().into(),
+        "--".into(),
+    ];
+    argv.extend(wrapped);
+    Ok(argv)
+}
+
+/// A short label for an SSH failure, when the text is one of the known cases.
+pub fn classify_ssh_error(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("auth refused")
+        || lower.contains("authentication failed")
+        || lower.contains("authentication refused")
+        || lower.contains("publickey")
+    {
+        return Some("auth refused");
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("could not resolve")
+        || lower.contains("name or service not known")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection refused")
+        || lower.contains("host unreachable")
+        || lower.contains("unreachable")
+    {
+        return Some("host unreachable");
+    }
+    if lower.contains("command missing")
+        || lower.contains("command not found")
+        || lower.contains("no such file")
+        || lower.contains("not found")
+    {
+        return Some("command missing");
+    }
+    None
+}
+
+pub fn explain_ssh(text: &str) -> Option<String> {
+    let kind = classify_ssh_error(text)?;
+    let detail = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(text)
+        .trim();
+    let lower = detail.to_ascii_lowercase();
+    if lower == kind || lower.starts_with(&format!("{kind}:")) {
+        return Some(detail.to_string());
+    }
+    Some(format!("{kind}: {detail}"))
+}
+
+/// Run a stop argv without blocking the window. The connect timeout bounds it.
+pub fn detach_stop(argv: Vec<String>) {
+    if argv.len() < 2 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("ssh-stop".into())
+        .spawn(move || {
+            let _ = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+}
+
 /// Stop argv. Signals only the remote program name (`pkill -x`), not a shell.
 pub fn ssh_stop(host: &str, remote: &[String]) -> Result<Vec<String>, String> {
     if !ssh_host_ok(host) {
@@ -629,8 +747,8 @@ pub fn ssh_stop(host: &str, remote: &[String]) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_command, build_command, normalize_ot, parse_command_settings, ssh_start, ssh_stop,
-        vram_hot, LaunchSettings, RequestParams,
+        adopt_command, build_command, classify_ssh_error, normalize_ot, parse_command_settings,
+        ssh_start, ssh_stdio, ssh_stop, vram_hot, LaunchSettings, RequestParams,
     };
 
     #[test]
@@ -727,19 +845,92 @@ mod tests {
     #[test]
     fn ssh_uses_keys_and_not_a_password() {
         let start = ssh_start(
-            "media-box",
+            "gpu-box.example",
             &["llama-server".into(), "--port".into(), "8091".into()],
         )
         .unwrap();
         assert!(start.iter().any(|token| token == "BatchMode=yes"));
-        assert!(start.iter().any(|token| token == "media-box"));
+        assert!(start.iter().any(|token| token == "gpu-box.example"));
         assert!(start.iter().any(|token| token == "llama-server"));
         assert!(!start.iter().any(|token| token.contains("password")));
-        let stop = ssh_stop("media-box", &["/usr/local/bin/llama-server".into()]).unwrap();
+        let stop = ssh_stop("gpu-box.example", &["/usr/local/bin/llama-server".into()]).unwrap();
         assert!(stop.windows(4).any(|part| {
             part[0] == "pkill" && part[1] == "-TERM" && part[2] == "-x" && part[3] == "llama-server"
         }));
         assert!(ssh_start("bad host", &["llama-server".into()]).is_err());
+    }
+
+    #[test]
+    fn ssh_stdio_holds_the_pipe_and_wraps_the_remote_command() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("AGENT_HOME".into(), "/path/to/work".into());
+        let argv = ssh_stdio(
+            "gpu-box.example",
+            &[
+                "grok".into(),
+                "agent".into(),
+                "--always-approve".into(),
+                "stdio".into(),
+            ],
+            "/path/to/work",
+            &env,
+        )
+        .unwrap();
+        assert_eq!(argv[0], "ssh");
+        assert!(argv.iter().any(|token| token == "-T"));
+        assert!(!argv.iter().any(|token| token == "-f"));
+        assert!(argv.iter().any(|token| token == "BatchMode=yes"));
+        assert!(argv.iter().any(|token| token == "ConnectTimeout=8"));
+        assert!(!argv.iter().any(|token| token.contains("password")));
+        let host = argv
+            .iter()
+            .position(|token| token == "gpu-box.example")
+            .unwrap();
+        assert_eq!(argv[host + 1], "--");
+        let env_at = argv.iter().position(|token| token == "env").unwrap();
+        assert!(env_at > host);
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair[0] == "-C" && pair[1] == "/path/to/work"));
+        assert!(argv.iter().any(|token| token == "AGENT_HOME=/path/to/work"));
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair[0] == "grok" && pair[1] == "agent"));
+        assert_eq!(argv.last().map(String::as_str), Some("stdio"));
+        let bare = ssh_stdio("other.example", &["hermes".into(), "acp".into()], "", &env).unwrap();
+        assert!(!bare.iter().any(|token| token == "-C"));
+        assert!(ssh_stdio("bad host", &["grok".into()], "", &Default::default()).is_err());
+        let missing = ssh_stdio("gpu-box.example", &[], "", &Default::default()).unwrap_err();
+        assert!(missing.contains("command missing"));
+        assert_eq!(
+            classify_ssh_error("Permission denied (publickey)."),
+            Some("auth refused")
+        );
+        assert_eq!(
+            classify_ssh_error(
+                "ssh: connect to host gpu-box.example port 22: Connection timed out"
+            ),
+            Some("host unreachable")
+        );
+        assert_eq!(
+            classify_ssh_error(
+                "Could not resolve hostname gpu-box.example: Name or service not known"
+            ),
+            Some("host unreachable")
+        );
+        assert_eq!(
+            classify_ssh_error("bash: grok: command not found"),
+            Some("command missing")
+        );
+        let once = super::explain_ssh(
+            "ssh: Could not resolve hostname gpu-box.example: Name or service not known",
+        )
+        .unwrap();
+        assert_eq!(
+            once,
+            "host unreachable: ssh: Could not resolve hostname gpu-box.example: Name or service not known"
+        );
+        assert_eq!(super::explain_ssh(&once).as_deref(), Some(once.as_str()));
     }
 
     #[test]

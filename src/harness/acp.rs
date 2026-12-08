@@ -70,6 +70,15 @@ impl Drop for Guard {
     }
 }
 
+/// Signals the remote harness after the local ssh child is gone.
+struct RemoteKill(Vec<String>);
+
+impl Drop for RemoteKill {
+    fn drop(&mut self) {
+        crate::launch::detach_stop(std::mem::take(&mut self.0));
+    }
+}
+
 pub async fn collect_one_turn(
     command: &[String],
     work_dir: &Path,
@@ -167,20 +176,44 @@ async fn run_acp(
     mut cmds: UnboundedReceiver<PromptCmd>,
     events: UnboundedSender<AgentEvent>,
 ) -> Result<(), String> {
+    let remote = !launch.remote_host.is_empty();
     if launch.command.is_empty() {
-        return Err("harness command is empty".into());
+        return Err(if remote {
+            "command missing".into()
+        } else {
+            "harness command is empty".into()
+        });
     }
-    let cwd = std::path::absolute(&launch.work_dir).unwrap_or_else(|_| launch.work_dir.clone());
-    let argv = apply_model_arg(
+    let model_argv = apply_model_arg(
         &launch.command,
         launch.model_arg.as_deref(),
         &launch.model,
         &launch.endpoint_id,
         &launch.base_url,
     );
-    if argv.is_empty() {
-        return Err("harness command is empty".into());
+    if model_argv.is_empty() {
+        return Err(if remote {
+            "command missing".into()
+        } else {
+            "harness command is empty".into()
+        });
     }
+    let (argv, cwd, local_env) = if remote {
+        let wrapped = crate::launch::ssh_stdio(
+            &launch.remote_host,
+            &model_argv,
+            &launch.work_dir.to_string_lossy(),
+            &launch.env,
+        )?;
+        (
+            wrapped,
+            std::env::temp_dir(),
+            std::collections::BTreeMap::new(),
+        )
+    } else {
+        let cwd = std::path::absolute(&launch.work_dir).unwrap_or_else(|_| launch.work_dir.clone());
+        (model_argv, cwd, launch.env.clone())
+    };
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -189,7 +222,7 @@ async fn run_acp(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for (key, value) in &launch.env {
+    for (key, value) in &local_env {
         if crate::config::is_env_name(key) {
             command.env(key, value);
         }
@@ -198,9 +231,15 @@ async fn run_acp(
     {
         command.process_group(0);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("could not start {}: {err}", argv[0]))?;
+    let mut child = command.spawn().map_err(|err| {
+        let raw = format!("could not start {}: {err}", argv[0]);
+        crate::launch::explain_ssh(&raw).unwrap_or(raw)
+    })?;
+    let _remote_kill = RemoteKill(if remote {
+        launch.remote_stop.clone()
+    } else {
+        Vec::new()
+    });
     let stdin = child
         .stdin
         .take()
@@ -296,6 +335,24 @@ async fn run_acp(
                         break;
                     }
                     Some(PromptCmd::Cancel) => {
+                        if remote {
+                            if let Some(session_id) = &session_id {
+                                let _ = write_msg(
+                                    &mut stdin,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/cancel",
+                                        "params": {"sessionId": session_id}
+                                    }),
+                                )
+                                .await;
+                            }
+                            let _ = events.send(AgentEvent::TurnFinished {
+                                stop_reason: "cancelled".into(),
+                            });
+                            closed_by_client = true;
+                            break;
+                        }
                         if session_id.is_none() {
                             closed_by_client = true;
                             break;
@@ -434,7 +491,9 @@ async fn finish_early(
     message: &str,
 ) -> Result<(), String> {
     let _ = emit_stderr(events, log).await;
-    Err(message.into())
+    let message =
+        crate::launch::explain_ssh(&log.snapshot()).unwrap_or_else(|| message.to_string());
+    Err(message)
 }
 
 async fn handle_message(
@@ -585,6 +644,12 @@ async fn handle_message(
             }
         }
         "prompt" => {
+            if let Some((input_tokens, output_tokens)) = crate::events::usage_counts(&result) {
+                let _ = events.send(AgentEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                });
+            }
             let stop = result
                 .get("stopReason")
                 .and_then(Value::as_str)

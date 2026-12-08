@@ -1,24 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Small HTTP/1.1 client for local OpenAI-compatible servers.
+//! Small HTTP/1.1 client for OpenAI-compatible servers.
 //!
-//! Only `http://` is supported. Redirects are not followed, so a bearer token
-//! cannot be sent on to another host. Credentials in the URL are rejected.
+//! `http://` and `https://` are supported. Redirects are not followed, so a
+//! bearer token cannot be sent on to another host. Credentials in the URL
+//! are rejected. TLS uses the public web PKI and does not send a client cert.
 
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpUrl {
+    pub https: bool,
     pub host: String,
     pub port: u16,
     pub path: String,
 }
 
 pub fn parse_http_url(url: &str) -> Result<HttpUrl, String> {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return Err("only http:// endpoints are supported".into());
+    let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err("only http:// and https:// endpoints are supported".into());
     };
     if rest.is_empty() {
         return Err("endpoint URL is empty".into());
@@ -33,14 +40,19 @@ pub fn parse_http_url(url: &str) -> Result<HttpUrl, String> {
                 .into(),
         );
     }
-    let (host, port) = split_host_port(authority)?;
+    let (host, port) = split_host_port(authority, if https { 443 } else { 80 })?;
     if host.is_empty() {
         return Err("endpoint host is empty".into());
     }
-    Ok(HttpUrl { host, port, path })
+    Ok(HttpUrl {
+        https,
+        host,
+        port,
+        path,
+    })
 }
 
-fn split_host_port(authority: &str) -> Result<(String, u16), String> {
+fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), String> {
     if let Some(host) = authority.strip_prefix('[') {
         let Some((host, after)) = host.split_once(']') else {
             return Err("bad endpoint host".into());
@@ -48,7 +60,7 @@ fn split_host_port(authority: &str) -> Result<(String, u16), String> {
         let port = if let Some(port) = after.strip_prefix(':') {
             parse_port(port)?
         } else if after.is_empty() {
-            80
+            default_port
         } else {
             return Err("bad endpoint host".into());
         };
@@ -60,7 +72,7 @@ fn split_host_port(authority: &str) -> Result<(String, u16), String> {
         }
         return Ok((host.to_string(), parse_port(port)?));
     }
-    Ok((authority.to_string(), 80))
+    Ok((authority.to_string(), default_port))
 }
 
 fn parse_port(port: &str) -> Result<u16, String> {
@@ -78,7 +90,12 @@ pub fn join_url(base: &str, rel: &str) -> String {
 
 pub fn origin(base: &str) -> Result<String, String> {
     let url = parse_http_url(base)?;
-    Ok(format!("http://{}:{}", bracket_host(&url.host), url.port))
+    Ok(format!(
+        "{}://{}:{}",
+        if url.https { "https" } else { "http" },
+        bracket_host(&url.host),
+        url.port
+    ))
 }
 
 pub fn safe_target(url: &str) -> String {
@@ -90,7 +107,8 @@ pub fn safe_target(url: &str) -> String {
                 .next()
                 .unwrap_or(parsed.path.as_str());
             format!(
-                "http://{}:{}{path}",
+                "{}://{}:{}{path}",
+                if parsed.https { "https" } else { "http" },
                 bracket_host(&parsed.host),
                 parsed.port
             )
@@ -151,10 +169,9 @@ async fn exchange_inner(
     on_body: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send),
 ) -> Result<ResponseHead, String> {
     let parsed = parse_http_url(url)?;
-    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
-        .await
-        .map_err(|_| format!("could not connect to {}", safe_target(url)))?;
-    let host_header = if parsed.port == 80 {
+    let mut reader = connect_reader(&parsed, url).await?;
+    let default_port = if parsed.https { 443 } else { 80 };
+    let host_header = if parsed.port == default_port {
         bracket_host(&parsed.host)
     } else {
         format!("{}:{}", bracket_host(&parsed.host), parsed.port)
@@ -174,24 +191,22 @@ async fn exchange_inner(
     if let Some(body) = body {
         req.push_str("Content-Type: application/json\r\n");
         req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-        stream
+        reader
             .write_all(req.as_bytes())
             .await
             .map_err(|err| err.to_string())?;
-        stream
+        reader
             .write_all(body)
             .await
             .map_err(|err| err.to_string())?;
     } else {
         req.push_str("\r\n");
-        stream
+        reader
             .write_all(req.as_bytes())
             .await
             .map_err(|err| err.to_string())?;
     }
-    stream.flush().await.map_err(|err| err.to_string())?;
-
-    let mut reader = BufReader::new(stream);
+    reader.flush().await.map_err(|err| err.to_string())?;
     let mut status_line = String::new();
     if reader
         .read_line(&mut status_line)
@@ -268,8 +283,89 @@ fn parse_status(line: &str) -> Result<u16, String> {
         .map_err(|_| "bad status code".into())
 }
 
+enum Io {
+    Plain(TcpStream),
+    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+impl AsyncRead for Io {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Io::Plain(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Io::Tls(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Io {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Io::Plain(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Io::Tls(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Io::Plain(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Io::Tls(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Io::Plain(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Io::Tls(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn connect_reader(parsed: &HttpUrl, url: &str) -> Result<BufReader<Io>, String> {
+    let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .await
+        .map_err(|_| format!("could not connect to {}", safe_target(url)))?;
+    if !parsed.https {
+        return Ok(BufReader::new(Io::Plain(tcp)));
+    }
+    let name = rustls::pki_types::ServerName::try_from(parsed.host.clone())
+        .map_err(|_| "tls name is not valid".to_string())?;
+    let tls = tls_connector()?
+        .connect(name, tcp)
+        .await
+        .map_err(|_| format!("tls handshake failed for {}", safe_target(url)))?;
+    Ok(BufReader::new(Io::Tls(tls)))
+}
+
+fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    });
+    Ok(tokio_rustls::TlsConnector::from(Arc::clone(config)))
+}
+
 async fn read_exact_len(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut (dyn AsyncBufRead + Unpin + Send),
     mut remaining: usize,
     on_body: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send),
 ) -> Result<(), String> {
@@ -287,7 +383,7 @@ async fn read_exact_len(
 }
 
 async fn read_chunked(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut (dyn AsyncBufRead + Unpin + Send),
     on_body: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send),
 ) -> Result<(), String> {
     loop {
@@ -352,5 +448,20 @@ mod tests {
             safe_target("http://127.0.0.1:8080/v1/models?token=secret"),
             "http://127.0.0.1:8080/v1/models"
         );
+        assert!(!url.https);
+    }
+
+    #[test]
+    fn parses_https_without_keeping_a_query_secret() {
+        let url = parse_http_url("https://api.example/v1").unwrap();
+        assert!(url.https);
+        assert_eq!(url.host, "api.example");
+        assert_eq!(url.port, 443);
+        assert_eq!(
+            safe_target("https://api.example/v1/models?token=secret"),
+            "https://api.example:443/v1/models"
+        );
+        let err = parse_http_url("https://user:supersecret@api.example/v1").unwrap_err();
+        assert!(!err.contains("supersecret"));
     }
 }
