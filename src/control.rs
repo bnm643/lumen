@@ -889,6 +889,172 @@ pub fn list_model_rows(catalog: &Catalog) -> Vec<Value> {
     rows
 }
 
+/// Result of probing one harness the way the model menu does.
+#[derive(Clone, Debug)]
+pub struct NativeProbe {
+    pub harness_id: String,
+    pub models: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Native or both harnesses whose model list is still empty.
+pub fn harnesses_needing_native(catalog: &Catalog) -> Vec<String> {
+    catalog
+        .harnesses
+        .iter()
+        .filter(|harness| harness.accepts_native && harness.native.is_empty())
+        .map(|harness| harness.id.clone())
+        .collect()
+}
+
+/// The harness id to probe when `name` is a native harness with no list yet.
+pub fn harness_needs_native(catalog: &Catalog, name: &str) -> Option<String> {
+    let name = name.trim();
+    catalog
+        .harnesses
+        .iter()
+        .find(|harness| harness.id == name || harness.label == name)
+        .filter(|harness| harness.accepts_native && harness.native.is_empty())
+        .map(|harness| harness.id.clone())
+}
+
+fn cache_native_ids(catalog: &mut Catalog, harness_id: &str, models: &[String]) {
+    if models.is_empty() {
+        return;
+    }
+    if let Some(choice) = catalog
+        .harnesses
+        .iter_mut()
+        .find(|harness| harness.id == harness_id)
+    {
+        if choice.native.is_empty() {
+            choice.native = models.to_vec();
+        }
+    }
+}
+
+fn apply_probes(catalog: &mut Catalog, probes: &[NativeProbe]) -> Vec<String> {
+    let mut failed = Vec::new();
+    for probe in probes {
+        if probe.models.is_empty() {
+            failed.push(probe.harness_id.clone());
+        } else {
+            cache_native_ids(catalog, &probe.harness_id, &probe.models);
+        }
+    }
+    failed
+}
+
+/// Validate after any on-demand probes. A failed probe accepts the model name
+/// and returns a warning. A probe that returned a list still rejects names
+/// that are not in it.
+pub fn resolve_after_probes(
+    catalog: &mut Catalog,
+    harness: &str,
+    endpoint: &str,
+    model: &str,
+    probes: &[NativeProbe],
+) -> Result<(ResolvedSelection, Option<String>), String> {
+    let failed = apply_probes(catalog, probes);
+    match resolve_selection(catalog, harness, endpoint, model) {
+        Ok(resolved) => Ok((resolved, None)),
+        Err(error) if accept_unverified(&error, catalog, harness, endpoint, model, &failed) => {
+            accept_unverified_model(catalog, harness, endpoint, model)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn accept_unverified(
+    error: &str,
+    catalog: &Catalog,
+    harness: &str,
+    endpoint: &str,
+    model: &str,
+    failed: &[String],
+) -> bool {
+    if error != "unknown model" || model.trim().is_empty() {
+        return false;
+    }
+    let Some(choice) = catalog
+        .harnesses
+        .iter()
+        .find(|item| item.id == harness || item.label == harness)
+    else {
+        return false;
+    };
+    choice.accepts_native && failed.iter().any(|id| id == &choice.id) && {
+        endpoint.trim().is_empty()
+            || !choice.accepts_endpoints
+            || catalog
+                .endpoints
+                .iter()
+                .any(|item| item.id == endpoint.trim() || item.label == endpoint.trim())
+    }
+}
+
+fn accept_unverified_model(
+    catalog: &Catalog,
+    harness: &str,
+    endpoint: &str,
+    model: &str,
+) -> Result<(ResolvedSelection, Option<String>), String> {
+    let choice = catalog
+        .harnesses
+        .iter()
+        .find(|item| item.id == harness || item.label == harness)
+        .ok_or_else(|| "unknown harness".to_string())?;
+    let endpoint = endpoint.trim();
+    let model = model.trim();
+    let (endpoint_id, base_url) = if endpoint.is_empty() {
+        (String::new(), String::new())
+    } else if !choice.accepts_endpoints {
+        return Err("harness does not use endpoints".into());
+    } else {
+        let found = catalog
+            .endpoints
+            .iter()
+            .find(|item| item.id == endpoint || item.label == endpoint)
+            .ok_or_else(|| "unknown endpoint".to_string())?;
+        (found.id.clone(), found.base_url.clone())
+    };
+    let warning = format!("could not load models for {}; accepted {model}", choice.id);
+    Ok((
+        ResolvedSelection {
+            harness_id: choice.id.clone(),
+            harness_label: choice.label.clone(),
+            model: model.into(),
+            endpoint_id,
+            base_url,
+        },
+        Some(warning),
+    ))
+}
+
+pub fn list_models_after_probes(
+    catalog: &mut Catalog,
+    probes: &[NativeProbe],
+) -> (Vec<Value>, Option<String>) {
+    let failed = apply_probes(catalog, probes);
+    let warning = if failed.is_empty() {
+        None
+    } else {
+        Some(format!("could not load models for {}", failed.join(", ")))
+    };
+    (list_model_rows(catalog), warning)
+}
+
+pub fn attach_warning(mut value: Value, warning: Option<String>) -> Value {
+    if let Some(warning) = warning {
+        if let Some(map) = value.as_object_mut() {
+            if map.get("ok").and_then(|item| item.as_bool()) == Some(true) {
+                map.insert("warning".into(), json!(warning));
+            }
+        }
+    }
+    value
+}
+
 /// `KEY=VALUE` lines, as printed by `systemctl --user show-environment`.
 pub fn parse_environment(text: &str) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
@@ -1562,9 +1728,12 @@ fn roundtrip_at(path: &Path, body: &Value, timeout: Duration) -> Result<Value, S
 /// Headless stand-in used by the socket test. It speaks the same commands and
 /// runs one local ACP harness. The window applies the same commands to live
 /// threads, including a remote machine's `ssh test -d` check.
+pub type NativeFetcher = std::sync::Arc<dyn Fn(&str) -> Result<Vec<String>, String> + Send + Sync>;
+
 pub struct Engine {
     command: Vec<String>,
     catalog: Catalog,
+    fetcher: Option<NativeFetcher>,
     next: u64,
     threads: Vec<Slot>,
 }
@@ -1600,6 +1769,23 @@ impl Engine {
         Self {
             command,
             catalog,
+            fetcher: None,
+            next: 1,
+            threads: Vec::new(),
+        }
+    }
+
+    /// `fetcher` stands in for the model menu's probe. It runs only for a
+    /// native harness whose list is still empty.
+    pub fn with_native_fetcher(
+        command: Vec<String>,
+        catalog: Catalog,
+        fetcher: NativeFetcher,
+    ) -> Self {
+        Self {
+            command,
+            catalog,
+            fetcher: Some(fetcher),
             next: 1,
             threads: Vec::new(),
         }
@@ -1624,7 +1810,7 @@ impl Engine {
         self.drain_all();
         match request.cmd.as_str() {
             "list" => success(json!({ "threads": self.snapshots() })),
-            "list-models" => success(json!({ "models": list_model_rows(&self.catalog) })),
+            "list-models" => self.list_models(),
             "status" => match request.thread {
                 None => success(json!({
                     "running": true,
@@ -1661,11 +1847,16 @@ impl Engine {
         if self.command.is_empty() {
             return failure("harness command is empty");
         }
-        let resolved = match resolve_selection(
-            &self.catalog,
+        let ids = harness_needs_native(&self.catalog, &request.harness)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let probes = self.collect_probes(&ids);
+        let (resolved, warning) = match resolve_after_probes(
+            &mut self.catalog,
             &request.harness,
             &request.endpoint,
             &request.model,
+            &probes,
         ) {
             Ok(resolved) => resolved,
             Err(error) => return failure(error),
@@ -1709,7 +1900,39 @@ impl Engine {
                 return sent;
             }
         }
-        success(json!({ "thread": id }))
+        attach_warning(success(json!({ "thread": id })), warning)
+    }
+
+    fn list_models(&mut self) -> Value {
+        let ids = harnesses_needing_native(&self.catalog);
+        let probes = self.collect_probes(&ids);
+        let (rows, warning) = list_models_after_probes(&mut self.catalog, &probes);
+        attach_warning(success(json!({ "models": rows })), warning)
+    }
+
+    fn collect_probes(&self, ids: &[String]) -> Vec<NativeProbe> {
+        let Some(fetcher) = &self.fetcher else {
+            return Vec::new();
+        };
+        ids.iter()
+            .map(|id| match fetcher(id) {
+                Ok(models) if !models.is_empty() => NativeProbe {
+                    harness_id: id.clone(),
+                    models,
+                    error: None,
+                },
+                Ok(_) => NativeProbe {
+                    harness_id: id.clone(),
+                    models: Vec::new(),
+                    error: Some("model probe returned no models".into()),
+                },
+                Err(error) => NativeProbe {
+                    harness_id: id.clone(),
+                    models: Vec::new(),
+                    error: Some(error),
+                },
+            })
+            .collect()
     }
 
     fn send(&mut self, request: Request) -> Value {
@@ -2386,5 +2609,119 @@ mod tests {
         assert!(cmdline_names_lumen(b"/usr/bin/lumen\0--control-socket\0"));
         assert!(!cmdline_names_lumen(b"/usr/bin/lumen-other\0"));
         assert!(!cmdline_names_lumen(b"not-lumen\0"));
+    }
+
+    fn native_catalog() -> Catalog {
+        Catalog {
+            harnesses: vec![
+                HarnessChoice {
+                    id: "agent".into(),
+                    label: "Agent".into(),
+                    accepts_endpoints: false,
+                    accepts_native: true,
+                    native: Vec::new(),
+                },
+                HarnessChoice {
+                    id: "other".into(),
+                    label: "Other".into(),
+                    accepts_endpoints: false,
+                    accepts_native: true,
+                    native: Vec::new(),
+                },
+                HarnessChoice {
+                    id: "plain".into(),
+                    label: "Plain".into(),
+                    accepts_endpoints: true,
+                    accepts_native: false,
+                    native: Vec::new(),
+                },
+            ],
+            endpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_unloaded_native_list_is_fetched_on_demand() {
+        let root = scratch("native");
+        let folder = root.join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_probe = calls.clone();
+        let seen_probe = seen.clone();
+        let fetcher: super::NativeFetcher = std::sync::Arc::new(move |id: &str| {
+            calls_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            seen_probe.lock().unwrap().push(id.to_string());
+            match id {
+                "agent" => Ok(vec!["opencode/deepseek-v4.1-flash-free".into()]),
+                "other" => Err("probe failed".into()),
+                _ => Err("missing".into()),
+            }
+        });
+        let mut engine =
+            super::Engine::with_native_fetcher(vec!["agent".into()], native_catalog(), fetcher);
+        let listed = engine.handle(super::Request {
+            cmd: "list-models".into(),
+            ..super::Request::default()
+        });
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let names = seen.lock().unwrap().clone();
+        assert_eq!(names, vec!["agent".to_string(), "other".to_string()]);
+        assert!(listed["models"].as_array().unwrap().iter().any(|row| {
+            row["harness"] == "agent"
+                && row["model"] == "opencode/deepseek-v4.1-flash-free"
+                && row["endpoint"] == ""
+        }));
+        assert_eq!(listed["warning"], "could not load models for other");
+        let created = engine.handle(new_request(
+            &folder.display().to_string(),
+            "opencode/deepseek-v4.1-flash-free",
+            "",
+        ));
+        assert_eq!(created["ok"], true, "{created}");
+        assert!(created.get("warning").is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let launch = engine
+            .planned_launch(created["thread"].as_u64().unwrap())
+            .unwrap();
+        assert_eq!(launch.model, "opencode/deepseek-v4.1-flash-free");
+        assert!(launch.endpoint_id.is_empty());
+        let rejected = engine.handle(new_request(
+            &folder.display().to_string(),
+            "not-in-the-list",
+            "",
+        ));
+        assert_eq!(rejected["error"], "unknown model");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let failing: super::NativeFetcher =
+            std::sync::Arc::new(|_id: &str| Err("probe failed".into()));
+        let mut unverified =
+            super::Engine::with_native_fetcher(vec!["agent".into()], native_catalog(), failing);
+        let accepted = unverified.handle(new_request(
+            &folder.display().to_string(),
+            "opencode/deepseek-v4.1-flash-free",
+            "",
+        ));
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        assert_eq!(
+            accepted["warning"],
+            "could not load models for agent; accepted opencode/deepseek-v4.1-flash-free"
+        );
+        let launch = unverified
+            .planned_launch(accepted["thread"].as_u64().unwrap())
+            .unwrap();
+        assert_eq!(launch.model, "opencode/deepseek-v4.1-flash-free");
+        let still_unloaded = unverified.handle(super::Request {
+            cmd: "list-models".into(),
+            ..super::Request::default()
+        });
+        assert!(still_unloaded["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["harness"] == "agent" && row["model"] == "" }));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

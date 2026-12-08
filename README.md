@@ -495,7 +495,10 @@ the same way the window does, and rejects an empty path, a relative path,
 and home. `--model` and `--endpoint` are optional. When either is set, it
 must match `list-models`. The thread keeps that choice. A background start
 uses it, and does not copy the endpoint selected in the window. Omit both
-to leave the model and endpoint empty.
+to leave the model and endpoint empty. A native model list that is not
+loaded yet is probed the same way the model menu probes it, and the result
+is kept. If that probe fails, the model name is still accepted and the
+response includes `warning`.
 
 A busy thread queues the next prompt. `tail` returns transcript events
 newer than `since`: messages, tool calls, and status changes. `close`

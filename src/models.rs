@@ -96,6 +96,45 @@ pub fn parse_opencode_models(text: &str) -> Vec<ListedModel> {
     models
 }
 
+/// Probe a harness the same way the model menu does.
+///
+/// The menu runs `<command> models` only when the executable name is
+/// `opencode`. Anything else has no standalone probe; the caller treats that
+/// as a failed fetch.
+pub async fn probe_native_models(command: &[String]) -> Result<Vec<String>, String> {
+    let Some(binary) = command.first() else {
+        return Err("harness command is empty".into());
+    };
+    let name = std::path::Path::new(binary)
+        .file_name()
+        .and_then(|item| item.to_str())
+        .unwrap_or("");
+    if name != "opencode" {
+        return Err("this harness has no model probe".into());
+    }
+    let listed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new(binary).arg("models").output(),
+    )
+    .await;
+    match listed {
+        Ok(Ok(output)) if output.status.success() => {
+            let models = parse_opencode_models(&String::from_utf8_lossy(&output.stdout))
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>();
+            if models.is_empty() {
+                Err("model probe returned no models".into())
+            } else {
+                Ok(models)
+            }
+        }
+        Ok(Ok(output)) => Err(format!("model probe exited {}", output.status)),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("model probe timed out".into()),
+    }
+}
+
 fn take_config_options(
     options: &[Value],
     models: &mut Vec<ListedModel>,
@@ -328,5 +367,39 @@ not a model
         let models = parse_opencode_models(text);
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "opencode/deepseek-v4.1-flash-free");
+    }
+
+    #[tokio::test]
+    async fn an_unloaded_opencode_list_is_probed_with_models() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let binary = root.join("opencode");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = models ]; then echo opencode/deepseek-v4.1-flash-free; fi\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listed = super::probe_native_models(&[binary.to_string_lossy().into_owned()])
+            .await
+            .unwrap();
+        assert_eq!(
+            listed,
+            vec!["opencode/deepseek-v4.1-flash-free".to_string()]
+        );
+        let missed = super::probe_native_models(&["/tmp/not-opencode".into()])
+            .await
+            .unwrap_err();
+        assert!(missed.contains("no model probe"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

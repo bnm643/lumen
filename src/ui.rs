@@ -476,6 +476,11 @@ enum Message {
     ControlChecked {
         job: crate::control::Job,
         result: Result<(), String>,
+        probes: Vec<crate::control::NativeProbe>,
+    },
+    ControlNative {
+        job: crate::control::Job,
+        probes: Vec<crate::control::NativeProbe>,
     },
     ControlClosed,
     QuitNow,
@@ -1245,7 +1250,12 @@ impl Application for App {
             }
             Message::BootControl => self.boot_control(),
             Message::Control(job) => self.on_control(job),
-            Message::ControlChecked { job, result } => self.on_control_checked(job, result),
+            Message::ControlChecked {
+                job,
+                result,
+                probes,
+            } => self.on_control_checked(job, result, probes),
+            Message::ControlNative { job, probes } => self.finish_control(job, probes),
             Message::ControlClosed => {
                 self.control_rx = None;
                 cosmic::task::none()
@@ -2517,6 +2527,36 @@ The notes file is the source for this update. Read it first, then summarize the 
             }
             _ => {}
         }
+        let fetches = self.native_fetches_for(&job.request);
+        if fetches.is_empty() {
+            return self.finish_control(job, Vec::new());
+        }
+        cosmic::task::future(async move {
+            let mut probes = Vec::new();
+            for (id, command) in fetches {
+                let probe = match crate::models::probe_native_models(&command).await {
+                    Ok(models) => crate::control::NativeProbe {
+                        harness_id: id,
+                        models,
+                        error: None,
+                    },
+                    Err(error) => crate::control::NativeProbe {
+                        harness_id: id,
+                        models: Vec::new(),
+                        error: Some(error),
+                    },
+                };
+                probes.push(probe);
+            }
+            Message::ControlNative { job, probes }
+        })
+    }
+
+    fn finish_control(
+        &mut self,
+        job: crate::control::Job,
+        probes: Vec<crate::control::NativeProbe>,
+    ) -> Task<Message> {
         match self.control_remote_host(&job.request) {
             Err(error) => {
                 job.reply.send(crate::control::failure(error));
@@ -2528,12 +2568,16 @@ The notes file is the source for this update. Read it first, then summarize the 
                     self.pump_control(),
                     cosmic::task::future(async move {
                         let result = crate::launch::ssh_dir_exists(&host, &path).await;
-                        Message::ControlChecked { job, result }
+                        Message::ControlChecked {
+                            job,
+                            result,
+                            probes,
+                        }
                     }),
                 ])
             }
             Ok(None) => {
-                let (value, task) = self.control_apply(&job.request);
+                let (value, task) = self.control_apply(&job.request, &probes);
                 job.reply.send(value);
                 cosmic::task::batch(vec![self.pump_control(), task])
             }
@@ -2544,10 +2588,11 @@ The notes file is the source for this update. Read it first, then summarize the 
         &mut self,
         job: crate::control::Job,
         result: Result<(), String>,
+        probes: Vec<crate::control::NativeProbe>,
     ) -> Task<Message> {
         let (value, task) = match result {
             Err(error) => (crate::control::failure(error), cosmic::task::none()),
-            Ok(()) => self.control_new(&job.request, true),
+            Ok(()) => self.control_new(&job.request, true, &probes),
         };
         job.reply.send(value);
         cosmic::task::batch(vec![self.pump_control(), task])
@@ -2575,24 +2620,83 @@ The notes file is the source for this update. Read it first, then summarize the 
         Ok(Some(machine.ssh.clone()))
     }
 
+    fn native_fetches_for(&self, request: &crate::control::Request) -> Vec<(String, Vec<String>)> {
+        let catalog = self.control_catalog();
+        let ids = match request.cmd.as_str() {
+            "list-models" => crate::control::harnesses_needing_native(&catalog),
+            "new" => crate::control::harness_needs_native(&catalog, &request.harness)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
+        ids.into_iter()
+            .map(|id| {
+                let command = self
+                    .config
+                    .harnesses
+                    .iter()
+                    .find(|harness| harness.id == id)
+                    .map(|harness| harness.command.clone())
+                    .unwrap_or_default();
+                (id, command)
+            })
+            .collect()
+    }
+
+    fn remember_native(&mut self, catalog: &crate::control::Catalog) {
+        let mut changed = false;
+        for harness in &catalog.harnesses {
+            if harness.native.is_empty() {
+                continue;
+            }
+            if self
+                .native_models
+                .get(&harness.id)
+                .is_some_and(|models| !models.is_empty())
+            {
+                continue;
+            }
+            self.native_models.insert(
+                harness.id.clone(),
+                harness
+                    .native
+                    .iter()
+                    .map(|id| (id.clone(), id.clone()))
+                    .collect(),
+            );
+            changed = true;
+        }
+        if changed {
+            self.rebuild_choices();
+        }
+    }
+
     fn control_apply(
         &mut self,
         request: &crate::control::Request,
+        probes: &[crate::control::NativeProbe],
     ) -> (serde_json::Value, Task<Message>) {
         match request.cmd.as_str() {
             "list" => (self.control_list(), cosmic::task::none()),
-            "list-models" => (
-                crate::control::success(serde_json::json!({
-                    "models": crate::control::list_model_rows(&self.control_catalog())
-                })),
-                cosmic::task::none(),
-            ),
+            "list-models" => {
+                let mut catalog = self.control_catalog();
+                let (rows, warning) =
+                    crate::control::list_models_after_probes(&mut catalog, probes);
+                self.remember_native(&catalog);
+                (
+                    crate::control::attach_warning(
+                        crate::control::success(serde_json::json!({ "models": rows })),
+                        warning,
+                    ),
+                    cosmic::task::none(),
+                )
+            }
             "status" => (self.control_status(request.thread), cosmic::task::none()),
             "tail" => (
                 self.control_tail(request.thread.unwrap_or(0), request.since),
                 cosmic::task::none(),
             ),
-            "new" => self.control_new(request, false),
+            "new" => self.control_new(request, false, probes),
             "send" => self.control_send(request.thread.unwrap_or(0), request.prompt.trim()),
             "stop" => (
                 self.control_stop(request.thread.unwrap_or(0)),
@@ -2772,6 +2876,7 @@ The notes file is the source for this update. Read it first, then summarize the 
         &mut self,
         request: &crate::control::Request,
         checked: bool,
+        probes: &[crate::control::NativeProbe],
     ) -> (serde_json::Value, Task<Message>) {
         if self.config.harnesses.is_empty() {
             return (
@@ -2779,15 +2884,18 @@ The notes file is the source for this update. Read it first, then summarize the 
                 cosmic::task::none(),
             );
         }
-        let resolved = match crate::control::resolve_selection(
-            &self.control_catalog(),
+        let mut catalog = self.control_catalog();
+        let (resolved, warning) = match crate::control::resolve_after_probes(
+            &mut catalog,
             &request.harness,
             &request.endpoint,
             &request.model,
+            probes,
         ) {
             Ok(resolved) => resolved,
             Err(error) => return (crate::control::failure(error), cosmic::task::none()),
         };
+        self.remember_native(&catalog);
         let harness = resolved.harness_label;
         let machine = if request.machine == "local" {
             String::new()
@@ -2826,14 +2934,20 @@ The notes file is the source for this update. Read it first, then summarize the 
         );
         if request.prompt.trim().is_empty() {
             return (
-                crate::control::success(serde_json::json!({ "thread": id })),
+                crate::control::attach_warning(
+                    crate::control::success(serde_json::json!({ "thread": id })),
+                    warning,
+                ),
                 cosmic::task::none(),
             );
         }
         let (value, task) = self.control_send(id, request.prompt.trim());
         if value.get("ok") == Some(&serde_json::json!(true)) {
             (
-                crate::control::success(serde_json::json!({ "thread": id })),
+                crate::control::attach_warning(
+                    crate::control::success(serde_json::json!({ "thread": id })),
+                    warning,
+                ),
                 task,
             )
         } else {
@@ -5370,19 +5484,12 @@ The notes file is the source for this update. Read it first, then summarize the 
         }
         let id = harness.id.clone();
         cosmic::task::future(async move {
-            let listed = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                tokio::process::Command::new(binary).arg("models").output(),
-            )
-            .await;
-            let models = match listed {
-                Ok(Ok(output)) if output.status.success() => {
-                    crate::models::parse_opencode_models(&String::from_utf8_lossy(&output.stdout))
-                        .into_iter()
-                        .map(|model| (model.id, model.name))
-                        .collect()
-                }
-                _ => Vec::new(),
+            let models = match crate::models::probe_native_models(&[binary]).await {
+                Ok(models) => models
+                    .into_iter()
+                    .map(|model| (model.clone(), model))
+                    .collect(),
+                Err(_) => Vec::new(),
             };
             Message::NativeListed { id, models }
         })
